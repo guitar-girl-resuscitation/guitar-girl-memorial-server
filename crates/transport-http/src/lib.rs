@@ -309,6 +309,13 @@ pub async fn start(config: ServerConfig) -> Result<ServerHandle, String> {
         })?;
     let settings = database.execute(|db| db.connection_diagnostics()).await.map_err(|error| error.to_string())?;
     startup_progress(&config, &format!("[INFO] storage: database opened; integrity check passed; {settings}"));
+    let mut targets = Vec::new();
+    for row in master.follower_quests.iter().filter(|row| row.active) {
+        for (i, event) in row.conditions.iter().enumerate() {
+            targets.push((row.id, i as i64 + 1, event.clone(), row.thresholds[i]));
+        }
+    }
+    database.execute(move |db| db.configure_guide_targets(targets)).await.map_err(|error| error.to_string())?;
     let reward_rules = ggfm_domain::RewardRules {
         costume_fan_bonuses: master.costumes.iter().map(|row| {
             (row.id, (row.area, memorial_costume_fan_bonus(&master, row) as f32))
@@ -1234,13 +1241,7 @@ async fn exchange_currency(State(state): State<AppState>, Path(kind): Path<Strin
     let (_, _, mutation) = match admin_write_context(&state, &headers, event).await {
         Ok(context) => context, Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
     };
-    let mut matches = Vec::new();
-    for row in state.master.follower_quests.iter().filter(|row| row.active) {
-        for (i, condition) in row.conditions.iter().enumerate() {
-            if condition == event { matches.push((row.id, (i+1) as i64, row.thresholds[i])); }
-        }
-    }
-    match state.database.execute(move |db| db.exchange_currency(&mutation, spend, &matches)).await {
+    match state.database.execute(move |db| db.exchange_currency(&mutation, spend)).await {
         Ok((chocolate,candy)) => {
             runtime_log(&format!("diag memorial exchange event={event} spent=50 received=1"));
             Json(serde_json::json!({"chocolate":chocolate,"candy":candy})).into_response()

@@ -1,5 +1,6 @@
 mod actor;
 mod gp;
+mod guide;
 pub mod transfer;
 
 use std::{collections::BTreeMap, path::Path};
@@ -131,6 +132,7 @@ impl Database {
             });
         }
         if version == 0 || version == 4 { gp::migrate_v4(&mut connection)?; }
+        guide::init(&connection)?;
         Ok(Self { connection, reward_rules: std::sync::Arc::default(), achievement_ids: std::sync::Arc::default() })
     }
 
@@ -1275,8 +1277,8 @@ impl Database {
             }
             tx.execute(concat!(
                 "INSERT INTO quest_conditions(usn,chain_id,stage_id,condition_id,quantity,claimed) VALUES(?1,1,?2,?3,?4,0) ",
-                "ON CONFLICT(usn,chain_id,stage_id,condition_id) DO UPDATE SET quantity=MAX(quantity,excluded.quantity)"
-            ), params![usn,current_id,sub_id,condition_value])?;
+                "ON CONFLICT(usn,chain_id,stage_id,condition_id) DO UPDATE SET quantity=MAX(quantity,excluded.quantity) WHERE claimed=0"
+            ), params![usn,current_id,sub_id,condition_value.min(thresholds[(sub_id-1) as usize])])?;
             let index = (sub_id - 1) as usize;
             let quantity: f64 = tx.query_row(
                 "SELECT quantity FROM quest_conditions WHERE usn=?1 AND chain_id=1 AND stage_id=?2 AND condition_id=?3",
@@ -1304,6 +1306,7 @@ impl Database {
                 tx.execute("UPDATE follower_quests SET completed=1,updated_at=?1 WHERE usn=?2 AND chain_id=1 AND stage_id=?3", params![mutation.committed_at,usn,current_id])?;
                 if let Some(next_id) = next_id {
                     tx.execute("INSERT OR IGNORE INTO follower_quests(usn,chain_id,stage_id,completed,updated_at) VALUES(?1,1,?2,0,?3)", params![usn,next_id,mutation.committed_at])?;
+                    guide::on_enter(tx, usn)?;
                     result_id = next_id;
                 }
             }
@@ -1336,7 +1339,7 @@ impl Database {
     }
 
     pub fn record_skill_reset_ad(&mut self, mutation: &RpcMutation) -> Result<(), StoreError> {
-        self.commit_rpc_mutation(mutation, |tx| record_rewarded_ad(tx, mutation.identity.usn, None))
+        self.commit_rpc_mutation(mutation, |tx| guide::rewarded_ad(tx, mutation.identity.usn, None))
     }
 
     pub fn grant_ad_reward(
@@ -1369,7 +1372,7 @@ impl Database {
                     &profile.level_thresholds,
                 )?)
             } else { None };
-            record_rewarded_ad(tx, usn, None)?;
+            guide::rewarded_ad(tx, usn, None)?;
             let result=AdRewardOutcome { ad_id,day_count,total_count,last_view_time,rewards:applied,profile };
             let mut replay=result.clone(); replay.rewards.clear();
             Ok((result,Some(replay)))
@@ -2877,10 +2880,17 @@ impl Database {
                     granted.push(reward.clone());
                 }
             }
+            if purchase_kind == "shop" {
+                match target_id {
+                    6 | 50006 => guide::record(tx, mutation.identity.usn, "CheckMasterPackage", 1.0)?,
+                    12 | 10012 => guide::record(tx, mutation.identity.usn, "BuyFeverTime", 1.0)?,
+                    _ => {}
+                }
+            }
             let ad_level = ad_progression
                 .as_ref()
                 .map(|progression| {
-                    record_rewarded_ad(tx, mutation.identity.usn, Some(progression.group_id))?;
+                    guide::rewarded_ad(tx, mutation.identity.usn, Some(progression.group_id))?;
                     advance_ad_level(tx, mutation.identity.usn, progression)
                 })
                 .transpose()?;
@@ -2916,8 +2926,7 @@ impl Database {
 
     /// A memorial exchange spends 50 units and grants one of the other currency.
     /// The guide observes the debit only after it succeeds, in the same transaction.
-    pub fn exchange_currency(&mut self, mutation: &RpcMutation, spend: CurrencyKind,
-        conditions: &[(i64, i64, f64)]) -> Result<(f64, f64), StoreError> {
+    pub fn exchange_currency(&mut self, mutation: &RpcMutation, spend: CurrencyKind) -> Result<(f64, f64), StoreError> {
         let receive = match spend {
             CurrencyKind::Candy => CurrencyKind::Chocolate,
             CurrencyKind::Chocolate => CurrencyKind::Candy,
@@ -2927,17 +2936,6 @@ impl Database {
             let usn = mutation.identity.usn;
             deduct_currency(tx, usn, spend, 50.0)?;
             gp::credit_currency(tx, usn, receive, 1.0)?;
-            let stage: Option<i64> = tx.query_row(
-                "SELECT MAX(stage_id) FROM follower_quests WHERE usn=?1 AND chain_id=1",
-                [usn], |row| row.get(0))?;
-            for &(id, condition, goal) in conditions.iter().filter(|r| Some(r.0) == stage) {
-                tx.execute("INSERT INTO quest_conditions(usn,chain_id,stage_id,condition_id,quantity,claimed)
-                    SELECT usn,chain_id,stage_id,?3,MIN(50.0,?4),0 FROM follower_quests
-                    WHERE usn=?1 AND chain_id=1 AND stage_id=?2 AND completed=0
-                    ON CONFLICT(usn,chain_id,stage_id,condition_id) DO UPDATE SET
-                    quantity=MIN(?4,quest_conditions.quantity+50) WHERE claimed=0 AND quest_conditions.quantity<?4",
-                    params![usn,id,condition,goal])?;
-            }
             currency_balances(tx, usn)
         })
     }
@@ -3015,6 +3013,9 @@ impl Database {
                     mutation.committed_at
                 ],
             )?;
+            if kind == ContentKind::Music && current_level > 0 {
+                guide::record(tx, mutation.identity.usn, "MusicLevelUpCount", 1.0)?;
+            }
             let next_level = current_level.saturating_add(1).max(1);
             tx.execute(
                 concat!(
@@ -3681,26 +3682,6 @@ fn quest_snapshot(
     Ok(result)
 }
 
-// v8 guide: teacher task 2 is ADViewCount; the following stage distinguishes
-// free chocolate and free likes. Each has a target of one, with independent claims.
-fn record_rewarded_ad(tx: &rusqlite::Transaction<'_>, usn: Usn, shop_group: Option<i64>) -> Result<(), StoreError> {
-    let stage: Option<i64> = tx.query_row(
-        "SELECT stage_id FROM follower_quests WHERE usn=?1 AND chain_id=1 ORDER BY stage_id DESC LIMIT 1",
-        [usn], |r| r.get(0)).optional()?;
-    let (stage, condition) = match (stage, shop_group) {
-        (Some(4), _) => (4, 2),
-        (Some(5), Some(200010)) => (5, 1),
-        (Some(5), Some(210010)) => (5, 2),
-        _ => return Ok(()),
-    };
-    tx.execute("INSERT INTO quest_conditions(usn,chain_id,stage_id,condition_id,quantity,claimed)
-        SELECT usn,chain_id,stage_id,?3,1,0 FROM follower_quests
-        WHERE usn=?1 AND chain_id=1 AND stage_id=?2 AND completed=0
-        ON CONFLICT(usn,chain_id,stage_id,condition_id) DO UPDATE SET quantity=MAX(quantity,1) WHERE claimed=0",
-        params![usn,stage,condition])?;
-    Ok(())
-}
-
 fn ad_level_snapshot(
     tx: &rusqlite::Transaction<'_>,
     usn: Usn,
@@ -3779,7 +3760,11 @@ fn deduct_currency(
     if changed == 0 {
         return Err(DomainError::InsufficientBalance.into());
     }
-    Ok(())
+    match kind {
+        CurrencyKind::Candy => guide::record(tx, usn, "SpendCandyCount", amount),
+        CurrencyKind::Chocolate => guide::record(tx, usn, "SpendChochoCount", amount),
+        _ => Ok(()),
+    }
 }
 
 fn grant_fan_reward(
@@ -5384,6 +5369,10 @@ mod tests {
     #[test]
     fn rewarded_ad_guide_only_advances_on_committed_current_stage_events() {
         let (mut db, user) = setup();
+        db.configure_guide_targets(vec![
+            (4,2,"ADViewCount".into(),1.0), (5,1,"GetADChocoCount".into(),1.0),
+            (5,2,"GetADLikeCount".into(),1.0),
+        ]).unwrap();
         let session = db.begin_login(b"teacher", DeviceClock::new(700, 0).unwrap()).unwrap();
         let enter = |db: &Database, stage| {
             db.connection.execute("INSERT INTO follower_quests(usn,chain_id,stage_id,updated_at) VALUES(?1,1,?2,700)",

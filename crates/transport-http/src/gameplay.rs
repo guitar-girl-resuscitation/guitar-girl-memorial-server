@@ -5428,6 +5428,42 @@ mod tests {
 
 
     #[test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER extracted from v8"]
+    fn guide_main_chain_advances_once_per_three_distinct_claims() {
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let master = ggfm_master_data::MasterData::open_read_only(&path).unwrap().load_catalog().unwrap();
+        let mut db = Database::open_memory().unwrap();
+        let player = db.ensure_default_slot(100).unwrap();
+        let clock = DeviceClock::new(100, 0).unwrap();
+        let session = db.begin_login(b"guide-chain", clock).unwrap();
+        let mut stage = 1;
+        for row in master.follower_quests.iter().filter(|r| r.active && r.quest_type == 1) {
+            assert_eq!(row.id, stage);
+            for (index, slot) in [2_i64, 1, 3].into_iter().enumerate() {
+                let seq = stage * 10 + index as i64;
+                let rpc = mutation(&session, "setUserFollowerQuest", Some(seq), clock,
+                                   seq.to_string().as_bytes()).unwrap();
+                let claim = |db: &mut Database| db.advance_follower_quest(
+                    &rpc, stage, slot, row.thresholds[(slot-1) as usize], row.thresholds,
+                    vec![RewardGrant { reward_type: 1, reward_id: 1, amount: 1.0 }], Some(stage+1)
+                ).unwrap();
+                let outcome = claim(&mut db);
+                assert_eq!(outcome.rewards.len(), 1);
+                assert_eq!(outcome.next, index == 2);
+                if outcome.next {
+                    assert_eq!(outcome.quest.current_id, stage + 1);
+                    assert_eq!(outcome.quest.claimed, [false; 3]);
+                    assert_eq!(outcome.quest.condition_values, [0.; 3]);
+                }
+                assert!(claim(&mut db).rewards.is_empty());
+            }
+            stage += 1;
+        }
+        assert_eq!(stage, 43);
+        assert_eq!(db.currency(player.usn, CurrencyKind::Chocolate).unwrap(), 126.);
+    }
+
+    #[test]
     fn server_datetime_uses_device_offset() {
         assert_eq!(
             device_datetime_number(DeviceClock::new(0, 8 * 60).unwrap()),

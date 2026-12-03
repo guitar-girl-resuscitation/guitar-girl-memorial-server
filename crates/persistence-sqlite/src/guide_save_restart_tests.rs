@@ -1,4 +1,50 @@
 #[test]
+fn late_guide_events_are_scoped_capped_and_recover_prior_pack_orders() {
+    let (mut db, player) = setup();
+    let other = db.create_slot("Other", 100).unwrap();
+    let session = db.begin_login(b"late-guide", DeviceClock::new(100, 0).unwrap()).unwrap();
+    let call = |seq| RpcMutation {
+        nonce: session.nonce, identity: player.clone(), request_seq: seq,
+        rpc: "buyShop".into(), idempotency_key: format!("late:{seq}"), committed_at: 100 + seq,
+    };
+    let buy = |seq, id, group: Option<i64>| RewardPurchaseCommand {
+        transaction_id: format!("order:{seq}"), purchase_kind: "shop".into(), target_id: id,
+        cost: None, rewards: vec![RewardGrant { reward_type: 1, reward_id: 1, amount: 1.0 }],
+        ad_progression: group.map(|group_id| AdLevelProgression { group_id, thresholds: vec![(1,0)] }),
+    };
+    let enter = |db: &Database, usn, stage: i64| {
+        db.connection.execute("INSERT INTO follower_quests(usn,chain_id,stage_id,updated_at)
+            VALUES(?1,1,?2,100)", params![usn,stage]).unwrap();
+    };
+    let progress = |db: &Database, usn| db.player_snapshot(usn).unwrap()
+        .follower_quests.last().unwrap().condition_values;
+    enter(&db, player.usn, 14);
+    enter(&db, other.usn, 14);
+    db.purchase_rewards(&call(1), buy(1,50006,None)).unwrap();
+    let targets = vec![
+        (14,1,"CheckMasterPackage".into(),1.0), (14,2,"ADViewCount".into(),2.0),
+        (22,1,"BuyFeverTime".into(),2.0), (24,3,"GetADHeartCount".into(),3.0),
+    ];
+    for _ in 0..2 { db.configure_guide_targets(targets.clone()).unwrap(); }
+    assert_eq!(progress(&db, player.usn), [1.,0.,0.]);
+    // This slot has never logged in, so it has no session snapshot.
+    assert_eq!(db.connection.query_row("SELECT COUNT(*) FROM quest_conditions WHERE usn=?1",
+        [other.usn], |r| r.get::<_,i64>(0)).unwrap(), 0);
+    for _ in 0..2 { db.purchase_rewards(&call(2), buy(2,3,Some(200010))).unwrap(); }
+    assert_eq!(progress(&db, player.usn), [1.,1.,0.]);
+    for seq in 3..=4 { db.purchase_rewards(&call(seq), buy(seq,2,Some(210010))).unwrap(); }
+    assert_eq!(progress(&db, player.usn), [1.,2.,0.]);
+    enter(&db, player.usn, 22);
+    db.purchase_rewards(&call(5), buy(5,10012,None)).unwrap();
+    assert_eq!(progress(&db, player.usn), [1.,0.,0.]);
+    enter(&db, player.usn, 24);
+    db.purchase_rewards(&call(6), buy(6,3,Some(200010))).unwrap();
+    assert_eq!(progress(&db, player.usn), [0.;3]);
+    for seq in 7..=10 { db.purchase_rewards(&call(seq), buy(seq,18,Some(220010))).unwrap(); }
+    assert_eq!(progress(&db, player.usn), [0.,0.,3.]);
+}
+
+#[test]
 fn memorial_exchange_advances_only_the_current_spend_task_and_can_be_claimed() {
     let (mut db, identity) = setup();
     let clock = DeviceClock::new(500, 0).unwrap();
@@ -9,16 +55,18 @@ fn memorial_exchange_advances_only_the_current_spend_task_and_can_be_claimed() {
     };
     let usn = identity.usn;
     db.connection.execute("INSERT INTO follower_quests(usn,chain_id,stage_id,updated_at) VALUES(?1,1,8,500)", [usn]).unwrap();
-    let candy = [(8, 3, 50.0), (18, 3, 100.0)];
-    let chocolate = [(2, 2, 100.0)];
+    db.configure_guide_targets(vec![
+        (8,3,"SpendCandyCount".into(),50.0), (18,3,"SpendCandyCount".into(),100.0),
+        (2,2,"SpendChochoCount".into(),100.0),
+    ]).unwrap();
     db.grant_currency(usn, CurrencyKind::Chocolate, 50.0, "seed", 500).unwrap();
-    assert!(matches!(db.exchange_currency(&make(1,"candy"), CurrencyKind::Candy, &candy),
+    assert!(matches!(db.exchange_currency(&make(1,"candy"), CurrencyKind::Candy),
         Err(StoreError::Domain(DomainError::InsufficientBalance))));
-    assert_eq!(db.exchange_currency(&make(1,"choc"), CurrencyKind::Chocolate, &chocolate).unwrap(), (0.0,1.0));
+    assert_eq!(db.exchange_currency(&make(1,"choc"), CurrencyKind::Chocolate).unwrap(), (0.0,1.0));
     assert_eq!(db.player_snapshot(usn).unwrap().follower_quests.last().unwrap().condition_values, [0.0;3]);
     db.grant_currency(usn, CurrencyKind::Candy, 49.0, "top-up", 501).unwrap();
     for _ in 0..2 {
-        assert_eq!(db.exchange_currency(&make(2,"candy"), CurrencyKind::Candy, &candy).unwrap(), (1.0,0.0));
+        assert_eq!(db.exchange_currency(&make(2,"candy"), CurrencyKind::Candy).unwrap(), (1.0,0.0));
     }
     let snapshot = db.player_snapshot(usn).unwrap();
     let quest = snapshot.follower_quests.last().unwrap();
