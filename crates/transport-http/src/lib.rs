@@ -826,7 +826,14 @@ async fn log_request_head(request: Request<Body>, next: Next) -> Response {
     runtime_log(&format!(
         "request head: {method} {path} content-length={content_length} transfer-encoding={transfer_encoding} session_header={has_session}"
     ));
-    next.run(request).await
+    let seq = header_i64(request.headers(), REQUEST_SEQ_HEADER);
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    if !response.status().is_success() {
+        runtime_log(&format!("diag transport http={} seq={seq:?} elapsed_ms={}",
+            response.status().as_u16(), started.elapsed().as_millis()));
+    }
+    response
 }
 
 async fn memorial_notice(Path(locale): Path<String>) -> Html<String> {
@@ -1284,6 +1291,7 @@ async fn send_currency_mail(
             )
         })
         .await;
+    runtime_log(&format!("diag admin sendCurrency kind={currency:?} amount={amount} ok={}", result.is_ok()));
     mail_enqueue_response(result)
 }
 
@@ -1671,6 +1679,21 @@ async fn legacy_rpc(
         Err(message) => return thrift_error(spec, session.clock.unix_seconds, 995, message),
     };
     let sequence = header_i64(&headers, REQUEST_SEQ_HEADER).filter(|value| *value > 0);
+    let started = std::time::Instant::now();
+    // Only catalog identifiers. Never log session headers, raw requests or player text.
+    let detail = match rpc {
+        "chThirdStage" => format!(" stage={:?}", request.integer("I_id")),
+        "setUserFollowerQuest" => format!(" guide={:?} slot={:?}",
+            request.integer("I_CurrentID"), request.integer("I_SubID")),
+        "buyShop" | "buyMusic" | "buyPackage" | "receivePost" =>
+            format!(" item={:?}", request.integer("Idx")),
+        _ => String::new(),
+    };
+    runtime_log(&format!("diag server dispatch rpc={} seq={sequence:?}{detail}", spec.name));
+    if rpc == "userSave" {
+        let sections: Vec<_> = request.fields.keys().map(String::as_str).collect();
+        runtime_log(&format!("diag save decoded seq={sequence:?} bytes={} fields={}", raw_request.len(), sections.join(",")));
+    }
     if handler.mutating && sequence.is_none() {
         return thrift_error(spec, clock.unix_seconds, 994, "missing request sequence");
     }
@@ -1690,6 +1713,15 @@ async fn legacy_rpc(
     {
         Ok(data) => data,
         Err(error) => {
+            let kind = match &error {
+                gameplay::GameplayError::Protocol(_) => "protocol",
+                gameplay::GameplayError::Invalid(_) => "validation",
+                gameplay::GameplayError::Store(StoreError::Domain(ggfm_domain::DomainError::StaleRequest)) => "stale_sequence",
+                gameplay::GameplayError::Store(StoreError::IdempotencyConflict) => "replay_conflict",
+                gameplay::GameplayError::Store(StoreError::Sql(_)) => "sqlite",
+                gameplay::GameplayError::Store(_) => "storage_or_domain",
+            };
+            runtime_log(&format!("diag gameplay reject rpc={} seq={sequence:?} kind={kind}", spec.name));
             runtime_log(&format!("request rejected: gameplay handler: {error}"));
             tracing::warn!(%category, %rpc, %error, "gameplay RPC rejected");
             return thrift_error(spec, clock.unix_seconds, 993, &error.to_string());
@@ -1727,8 +1759,8 @@ async fn legacy_rpc(
     match response.and_then(|raw| encode_transport(&raw).map_err(Into::into)) {
         Ok(encoded) => {
             runtime_log(&format!(
-                "request complete: call={rpc} response_bytes={}",
-                encoded.len()
+                "diag server complete rpc={rpc} seq={sequence:?} response_bytes={} elapsed_ms={}",
+                encoded.len(), started.elapsed().as_millis()
             ));
             text_payload(encoded)
         }
@@ -1812,6 +1844,7 @@ fn header_i64(headers: &HeaderMap, name: &str) -> Option<i64> {
 }
 
 fn thrift_error(spec: &ggfm_protocol::RpcSpec, now: i64, code: i32, message: &str) -> Response {
+    runtime_log(&format!("diag server reject rpc={} code={code}", spec.name));
     match error_response(spec, now, code, message)
         .and_then(|raw| encode_transport(&raw).map_err(Into::into))
     {
