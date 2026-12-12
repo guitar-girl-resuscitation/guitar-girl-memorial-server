@@ -2519,14 +2519,18 @@ impl Database {
                 )?;
                 status = "ADD";
             }
-            let (count, maximum): (i32, i32) = tx.query_row(
-                "SELECT attendance_count,max_continuous_count FROM attendance_state WHERE usn=?1",
-                [mutation.identity.usn],
+            // The client uses Attendance_count for the streak buff. Lifetime
+            // attendance_count remains the source for the attendance achievement.
+            // Yesterday's streak is still valid until today ends without a claim.
+            let (streak, maximum): (i32, i32) = tx.query_row(
+                "SELECT CASE WHEN last_local_day BETWEEN ?2-1 AND ?2 THEN continuous_count ELSE 0 END,
+                        max_continuous_count FROM attendance_state WHERE usn=?1",
+                params![mutation.identity.usn, local_day],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             Ok(AttendanceResult {
                 status: status.to_owned(),
-                attendance_count: count,
+                attendance_count: streak,
                 attendance_date: local_day.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                 max_continuous_count: maximum,
             })
