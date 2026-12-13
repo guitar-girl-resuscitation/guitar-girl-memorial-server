@@ -2709,6 +2709,12 @@ impl Database {
         reward: &Reward,
         now: i64,
     ) -> Result<bool, StoreError> {
+        if let Reward::Currency { currency, amount } = reward {
+            if let Some(id) = memorial_production_id(subject_key, currency.key()) {
+                let grant = RewardGrant { reward_type: 1, reward_id: id, amount: *amount };
+                return queue_reward_mail_tx(tx, usn, post_id, subject_key, body_key, &grant, now);
+            }
+        }
         let inserted = tx.execute("INSERT OR IGNORE INTO mail(usn,post_id,subject_key,body_key,created_at) VALUES(?1,?2,?3,?4,?5)", params![usn,post_id,subject_key,body_key,now])?;
         if inserted == 0 {
             return Ok(false);
@@ -2736,14 +2742,15 @@ impl Database {
         let mail = statement
             .query_map([usn], |row| {
                 let reward_kind: String = row.get(6)?;
-                let reward_id: Option<i64> = row.get(7)?;
+                let subject: String = row.get(1)?;
+                let reward_id = mail_consume_id(row.get(7)?, &subject, &reward_kind, row.get(5)?);
                 let amount: Option<f64> = row.get(8)?;
                 let area: i32 = row.get(9)?;
                 let reward = stored_reward_grant(&reward_kind, reward_id, amount, area)
                     .map_err(store_to_sql)?;
                 Ok(MailSnapshot {
                     post_id: row.get(0)?,
-                    subject: row.get(1)?,
+                    subject,
                     body: row.get(2)?,
                     created_at: row.get(3)?,
                     read: row.get::<_, Option<i64>>(4)?.is_some(),
@@ -2783,6 +2790,14 @@ impl Database {
                 return Err(StoreError::MailAlreadyClaimed(post_id));
             }
             let grant = stored_reward_grant(&row.kind, row.reward_id, row.amount, row.area)?;
+            if matches!(grant.reward_id, 4 | 7 | 10) && grant.reward_type == 1 {
+                tx.execute(
+                    "UPDATE mail_rewards SET reward_id=?3,area=?4
+                     WHERE usn=?1 AND post_id=?2 AND reward_id IS NULL",
+                    params![mutation.identity.usn, post_id, grant.reward_id,
+                            if grant.reward_id == 4 { 1 } else { 2 }],
+                )?;
+            }
             apply_stored_reward(
                 tx, rules,
                 mutation.identity.usn,
@@ -3359,6 +3374,23 @@ struct StoredRewardRow {
     claimed_at: Option<i64>,
 }
 
+fn memorial_production_id(subject: &str, kind: &str) -> Option<i32> {
+    if subject != "memorial.currency.subject" { return None; }
+    match kind {
+        "ch1_like" => Some(4),
+        "ch2_like" => Some(7),
+        "ch2_note" => Some(10),
+        _ => None,
+    }
+}
+
+// Older memorial mail lost the Consume ID. Resolve it identically for the
+// inbox and receipt without changing literal rewards or historical receipts.
+fn mail_consume_id(id: Option<i64>, subject: &str, kind: &str, claimed: Option<i64>) -> Option<i64> {
+    if claimed.is_some() { return id; }
+    id.or_else(|| memorial_production_id(subject, kind).map(i64::from))
+}
+
 fn mail_reward_row(
     tx: &rusqlite::Transaction<'_>,
     usn: Usn,
@@ -3366,18 +3398,20 @@ fn mail_reward_row(
 ) -> Result<StoredRewardRow, StoreError> {
     tx.query_row(
         concat!(
-            "SELECT r.reward_kind,r.reward_id,r.amount,r.area,m.claimed_at FROM mail_rewards r ",
+            "SELECT r.reward_kind,r.reward_id,r.amount,r.area,m.claimed_at,m.subject_key FROM mail_rewards r ",
             "JOIN mail m ON m.usn=r.usn AND m.post_id=r.post_id ",
             "WHERE r.usn=?1 AND r.post_id=?2 AND m.deleted_at IS NULL"
         ),
         params![usn, post_id],
         |row| {
+            let kind: String = row.get(0)?;
+            let claimed_at = row.get(4)?;
             Ok(StoredRewardRow {
-                kind: row.get(0)?,
-                reward_id: row.get(1)?,
+                reward_id: mail_consume_id(row.get(1)?, &row.get::<_, String>(5)?, &kind, claimed_at),
+                kind,
                 amount: row.get(2)?,
                 area: row.get(3)?,
-                claimed_at: row.get(4)?,
+                claimed_at,
             })
         },
     )
@@ -4394,6 +4428,37 @@ mod tests {
                 "{table}.usn is not anchored to save_slots"
             );
         }
+    }
+
+    #[test]
+    fn memorial_mail_preserves_production_units_across_preview_claim_and_retry() {
+        let (mut db, user) = setup();
+        let session = db.begin_login(b"production-mail", DeviceClock::new(200, 0).unwrap()).unwrap();
+        let mutation = |seq| RpcMutation {
+            nonce: session.nonce, identity: user.clone(), request_seq: seq,
+            rpc: "mail".into(), idempotency_key: format!("production:{seq}"), committed_at: 200 + seq,
+        };
+        for (i, (currency, id)) in [
+            (CurrencyKind::Ch1Like, 4), (CurrencyKind::Ch2Like, 7), (CurrencyKind::Ch2Note, 10),
+            (CurrencyKind::Ch2Like, 7), (CurrencyKind::Ch2Note, 10),
+        ].into_iter().enumerate() {
+            let seq = i as i64 * 2 + 1;
+            let post = db.queue_generated_mail_rpc(&mutation(seq), "memorial.currency.subject",
+                "memorial.currency.body", &Reward::Currency { currency, amount: 1_000_000.0 }).unwrap();
+            if i >= 3 {
+                db.connection.execute("UPDATE mail_rewards SET reward_id=NULL,area=0 WHERE usn=?1 AND post_id=?2",
+                    params![user.usn,post]).unwrap();
+            }
+            let preview = db.mailbox(user.usn).unwrap().mail.remove(0).reward;
+            assert_eq!((preview.reward_id,preview.amount),(id,1_000_000.0));
+            let claim = mutation(seq+1);
+            assert_eq!(db.claim_mail_rpc(&claim,post).unwrap(), Some(preview.clone()));
+            assert_eq!(db.claim_mail_rpc(&claim,post).unwrap(), None);
+            assert_eq!(db.mailbox(user.usn).unwrap().mail[0].reward, preview);
+        }
+        assert_eq!(mail_consume_id(None,"other","ch2_note",None),None);
+        assert_eq!(mail_consume_id(Some(6),"memorial.currency.subject","ch2_like",None),Some(6));
+        assert_eq!(mail_consume_id(None,"memorial.currency.subject","ch2_like",Some(200)),None);
     }
 
     #[test]

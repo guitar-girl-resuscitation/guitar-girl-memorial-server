@@ -22,6 +22,24 @@ pub(crate) fn resolve<'a>(raw: &'a str, locale: &str) -> &'a str {
     else { raw }
 }
 
+pub(crate) fn production_memo(locale: &str, amount: f64) -> String {
+    let label = match super::normalized_notice_locale(locale) {
+        "zh-Hans" => "领取时的产量",
+        "zh-Hant" => "領取時的產量",
+        "ko" => "수령 시 생산량",
+        "ja" => "受取時の生産量",
+        "vi" => "Sản lượng khi nhận",
+        "es" => "Producción al reclamar",
+        "it" => "Produzione al momento del ritiro",
+        "id" => "Produksi saat diklaim",
+        "th" => "ผลผลิตขณะรับรางวัล",
+        "pt" => "Produção ao resgatar",
+        "hi" => "प्राप्त करते समय उत्पादन",
+        _ => "Production at claim time",
+    };
+    format!("{label} × {amount}")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

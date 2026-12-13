@@ -4538,7 +4538,16 @@ fn mail_wire_value(mail: &MailSnapshot) -> Result<Value, ProtocolEnvelopeError> 
         "Memo_pt",
         "Memo_hi",
     ] {
-        fields.push((memo.into(), text(crate::mail_copy::resolve(&mail.body, &memo[5..]))));
+        let locale = &memo[5..];
+        let body = if mail.body == "memorial.currency.body"
+            && mail.reward.reward_type == 1
+            && matches!(mail.reward.reward_id, 4 | 7 | 10)
+        {
+            text(&crate::mail_copy::production_memo(locale, mail.reward.amount))
+        } else {
+            text(crate::mail_copy::resolve(&mail.body, locale))
+        };
+        fields.push((memo.into(), body));
     }
     struct_value(schema, "post_model", "GetPostList", fields)
 }
