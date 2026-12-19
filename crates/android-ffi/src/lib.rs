@@ -20,6 +20,38 @@ use ggfm_transport_http::AssetSource;
 pub const ABI_VERSION: u32 = 1;
 mod terminal_banner;
 
+/// Launcher slot actions. Only list (0) writes output. Other actions return zero on success.
+/// # Safety
+/// Input paths and names are NUL-terminated UTF-8. Output is writable for capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggfm_server_slots(
+    directory: *const c_char, action: i32, usn: i64, alias: *const c_char,
+    output: *mut u8, capacity: usize,
+) -> i32 {
+    if directory.is_null() || alias.is_null() { return -1; }
+    let guard = state().lock().unwrap();
+    if guard.is_some() { return -2; }
+    let Ok(dir) = unsafe { CStr::from_ptr(directory) }.to_str() else { return -1 };
+    let Ok(name) = unsafe { CStr::from_ptr(alias) }.to_str() else { return -1 };
+    let path = PathBuf::from(dir).join("ggfm.sqlite3");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let result = if action == 0 && !path.try_exists().unwrap_or(true) {
+        Ok(b"[]".to_vec())
+    } else {
+        ggfm_persistence_sqlite::Database::open(&path)
+            .and_then(|mut db| db.launcher_slots(action, usn, name, now))
+    };
+    match result {
+        Ok(bytes) if bytes.is_empty() => 0,
+        Ok(bytes) if bytes.len() <= capacity && !output.is_null() => {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+            bytes.len() as i32
+        }
+        Ok(_) => -4,
+        Err(error) => { boot_log(format!("[ERROR] slots.{action}: {error}")); -3 }
+    }
+}
+
 /// Offline import/export, excluded by the same mutex as server start.
 /// # Safety
 /// Both paths must be valid NUL-terminated UTF-8 for the duration of the call.

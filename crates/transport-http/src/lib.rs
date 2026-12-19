@@ -1983,7 +1983,7 @@ mod tests {
     fn connection_diagnostics_report_the_actual_sqlite_configuration() {
         let database = Database::open_memory().unwrap();
         assert_eq!(database.connection_diagnostics().unwrap(),
-            "schema=5 journal=memory foreign_keys=1 synchronous=2");
+            "schema=6 journal=memory foreign_keys=1 synchronous=2");
     }
 
     #[tokio::test]

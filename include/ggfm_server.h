@@ -19,6 +19,7 @@ const char *ggfm_server_endpoint(void);
 int32_t ggfm_server_begin_login(int64_t device_unix_seconds, int32_t utc_offset_minutes);
 int64_t ggfm_server_active_usn(void);
 size_t ggfm_server_drain_logs(char *buffer, size_t capacity);
+int32_t ggfm_server_slots(const char *directory, int32_t action, int64_t usn, const char *alias, uint8_t *output, size_t capacity);
 int32_t ggfm_server_prepare_shutdown(void);
 int32_t ggfm_server_stop(void);
 

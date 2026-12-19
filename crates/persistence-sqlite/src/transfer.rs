@@ -21,12 +21,13 @@ fn validated(path: &Path) -> Result<Connection, StoreError> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 4 && version != DATABASE_SCHEMA_VERSION {
+    if !matches!(version, 4 | 5 | DATABASE_SCHEMA_VERSION) {
         return Err(StoreError::UnsupportedSchema { actual: version, expected: DATABASE_SCHEMA_VERSION });
     }
-    let expected = if version == 4 {
-        let db = Connection::open_in_memory()?;
+    let expected = if version < 6 {
+        let mut db = Connection::open_in_memory()?;
         db.execute_batch(crate::MIGRATION_1)?;
+        if version == 5 { crate::gp::migrate_v4(&mut db)?; }
         db
     } else { Database::open_memory()?.connection };
     if schema(&db)? != schema(&expected)? {
@@ -37,7 +38,7 @@ fn validated(path: &Path) -> Result<Connection, StoreError> {
         return Err(StoreError::Integrity("save integrity or foreign key check failed".into()));
     }
     // Validate exact balances before any restore touches the destination.
-    if version == DATABASE_SCHEMA_VERSION {
+    if version >= 5 {
         let mut statement = db.prepare("SELECT amount FROM gp_balances")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -85,6 +86,7 @@ pub fn import(source: &Path, destination: &Path) -> Result<(), StoreError> {
     upgraded.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = upgraded.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version == 4 { crate::gp::migrate_v4(&mut upgraded)?; }
+    if version < 6 { crate::slots::migrate_v5(&mut upgraded)?; }
     let mut current = Connection::open(destination)?;
     copy_transaction(&upgraded, &mut current)
 }
@@ -92,6 +94,41 @@ pub fn import(source: &Path, destination: &Path) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v5_import_preserves_pending_choice_and_slot_ids_through_export() {
+        let root = std::env::temp_dir().join(format!("ggfm-v5-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("old.sqlite");
+        let live = root.join("live.sqlite");
+        let copy = root.join("copy.sqlite");
+        let mut c = Connection::open(&source).unwrap();
+        c.execute_batch(crate::MIGRATION_1).unwrap();
+        c.pragma_update(None,"user_version",4).unwrap();
+        crate::gp::migrate_v4(&mut c).unwrap();
+        c.execute_batch("INSERT INTO save_slots VALUES(5,'105','Lily',1,1),(9,'109','Navi',1,1);
+            UPDATE runtime_selection SET active_usn=5,pending_usn=9;
+            INSERT INTO content_levels VALUES(9,'character',1,1234,0);").unwrap();
+        drop(c);
+        import(&source,&live).unwrap();
+        let mut db=Database::open(&live).unwrap();
+        let slots=db.slot_views().unwrap();
+        assert!(slots[0].active && slots[1].pending);
+        assert_eq!(slots[1].lily_level,1234);
+        db.launcher_slots(2,9,"莉莉 🎸",2).unwrap();
+        drop(db);
+        export(&live,&copy).unwrap();
+        let mut db=Database::open(&copy).unwrap();
+        assert_eq!(db.slot_views().unwrap()[1].display_name,"莉莉 🎸");
+        assert_eq!(db.create_slot("New",3).unwrap().usn,10);
+        drop(db);
+        assert_eq!(Connection::open(&source).unwrap().query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),5);
+        // The read-only WAL snapshot can leave sidecars until the next writable open.
+        drop(Connection::open(&live).unwrap().query_row("PRAGMA journal_mode=DELETE",[],|r|r.get::<_,String>(0)).unwrap());
+        for path in [source,live,copy] { fs::remove_file(path).unwrap(); }
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn legacy_import_upgrades_copy_without_modifying_export_or_losing_slots() {
         let root = std::env::temp_dir().join(format!("ggfm-legacy-transfer-{}-{}", std::process::id(),

@@ -1,4 +1,5 @@
 mod actor;
+mod slots;
 mod gp;
 mod guide;
 pub mod transfer;
@@ -26,7 +27,7 @@ pub use actor::DatabaseActor;
 
 const MIGRATION_1: &str = include_str!("../migrations/0001_initial.sql");
 const USER_ID_BASE: i64 = 1_788_360_000_000;
-const DATABASE_SCHEMA_VERSION: i64 = 5;
+const DATABASE_SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -57,7 +58,7 @@ pub enum StoreError {
     #[error("legacy balance cannot be recovered ({0}); original save preserved, no automatic rollback to an older backup")]
     UnrecoverableBalance(String),
     #[error(
-        "save database schema {actual} is unsupported (expected {expected}, or migratable version 4); original save was not reset"
+        "save database schema {actual} is unsupported (expected {expected}, or migratable versions 4 and 5); original save was not reset"
     )]
     UnsupportedSchema { actual: i64, expected: i64 },
     #[error("reward type {0} is not supported by the memorial inventory")]
@@ -86,6 +87,7 @@ pub struct SlotView {
     pub usn: Usn,
     pub user_id: String,
     pub display_name: String,
+    pub lily_level: i64,
     pub created_at: i64,
     pub updated_at: i64,
     pub active: bool,
@@ -125,13 +127,14 @@ impl Database {
         if version == 0 {
             connection.execute_batch(MIGRATION_1)?;
             connection.pragma_update(None, "user_version", 4)?;
-        } else if version != 4 && version != DATABASE_SCHEMA_VERSION {
+        } else if !matches!(version, 4 | 5 | DATABASE_SCHEMA_VERSION) {
             return Err(StoreError::UnsupportedSchema {
                 actual: version,
                 expected: DATABASE_SCHEMA_VERSION,
             });
         }
         if version == 0 || version == 4 { gp::migrate_v4(&mut connection)?; }
+        if version < 6 { slots::migrate_v5(&mut connection)?; }
         guide::init(&connection)?;
         Ok(Self { connection, reward_rules: std::sync::Arc::default(), achievement_ids: std::sync::Arc::default() })
     }
@@ -228,10 +231,10 @@ impl Database {
         achievement_ids: &[i64],
     ) -> Result<UserIdentity, StoreError> {
         let usn: i64 =
-            tx.query_row("SELECT COALESCE(MAX(usn),0)+1 FROM save_slots", [], |row| {
+            tx.query_row("UPDATE runtime_selection SET last_usn=max(last_usn,(SELECT COALESCE(MAX(usn),0) FROM save_slots))+1 WHERE singleton=1 RETURNING last_usn", [], |row| {
                 row.get(0)
             })?;
-        let user_id = (USER_ID_BASE + usn).to_string();
+        let user_id = USER_ID_BASE.checked_add(usn).ok_or_else(|| StoreError::Integrity("slot ID overflow".into()))?.to_string();
         tx.execute("INSERT INTO save_slots(usn,user_id,display_name,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)", params![usn,user_id,display_name,now])?;
         tx.execute(
             concat!(
@@ -388,7 +391,9 @@ impl Database {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let mut statement = self.connection.prepare(
-            "SELECT usn,user_id,display_name,created_at,updated_at FROM save_slots ORDER BY usn",
+            "SELECT s.usn,user_id,display_name,created_at,updated_at,COALESCE(c.level,1)
+             FROM save_slots s LEFT JOIN content_levels c
+             ON c.usn=s.usn AND c.kind='character' AND c.content_id=1 ORDER BY s.usn",
         )?;
         Ok(statement
             .query_map([], |row| {
@@ -397,6 +402,7 @@ impl Database {
                     usn,
                     user_id: row.get(1)?,
                     display_name: row.get(2)?,
+                    lily_level: row.get(5)?,
                     created_at: row.get(3)?,
                     updated_at: row.get(4)?,
                     active: active == Some(usn),
