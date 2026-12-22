@@ -96,7 +96,10 @@ pub unsafe extern "C" fn ggfm_server_startup_banner(
     required
 }
 
+type LocalReply = Result<(u16, Vec<u8>), String>;
+
 enum Control {
+    Dispatch(ggfm_transport_http::LocalRequest, mpsc::SyncSender<LocalReply>),
     BeginLogin {
         clock: DeviceClock,
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -238,6 +241,27 @@ pub unsafe extern "C" fn ggfm_server_start(
     utc_offset_minutes: i32,
     capability_utf8: *const c_char,
 ) -> i32 {
+    unsafe { start_transport(data_dir_utf8, asset_manager, device_unix_seconds, utc_offset_minutes, capability_utf8, false) }
+}
+
+/// Start without opening a port. Older builds keep their original ABI and listener.
+/// # Safety
+/// Same lifetime and pointer requirements as ggfm_server_start.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggfm_server_start_local(
+    directory: *const c_char, assets: *mut c_void, seconds: i64, offset: i32, capability: *const c_char,
+) -> i32 {
+    unsafe { start_transport(directory, assets, seconds, offset, capability, true) }
+}
+
+unsafe fn start_transport(
+    data_dir_utf8: *const c_char,
+    asset_manager: *mut c_void,
+    device_unix_seconds: i64,
+    utc_offset_minutes: i32,
+    capability_utf8: *const c_char,
+    local: bool,
+) -> i32 {
     startup_logs().lock().unwrap().clear();
     boot_log("runtime.abi.ready");
     if data_dir_utf8.is_null() || capability_utf8.is_null() {
@@ -304,14 +328,14 @@ pub unsafe extern "C" fn ggfm_server_start(
                         }
                     };
                 runtime.block_on(async move {
-                    match ggfm_transport_http::start(ggfm_transport_http::ServerConfig {
+                    match ggfm_transport_http::start_with_transport(ggfm_transport_http::ServerConfig {
                         database_path: data_dir.join("ggfm.sqlite3"),
                         master_data_path,
                         capability,
                         clock,
                         asset_source,
                         progress: Some(Arc::new(|message: &str| boot_log(message))),
-                    })
+                    }, local)
                     .await
                     {
                         Ok(mut handle) => {
@@ -319,6 +343,10 @@ pub unsafe extern "C" fn ggfm_server_start(
                             let _ = ready_tx.send(Ok(handle.endpoint.clone()));
                             while let Some(command) = control_rx.recv().await {
                                 match command {
+                                    Control::Dispatch(input, reply) => {
+                                        let result = handle.dispatch(input).await;
+                                        let _ = reply.send(result.map(|(code, bytes)| (code, bytes.into())));
+                                    }
                                     Control::BeginLogin { clock, reply } => {
                                         boot_log("identity.login.begin");
                                         let result =
@@ -578,4 +606,48 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 pub extern "C" fn ggfm_ch3_guest_bonus(stage_id: i64, hinted_slots: u32, level: i32, base_score: i32) -> i32 {
     ggfm_policy_memorial::ch3_guest_bonus(stage_id, hinted_slots as usize, level, base_score)
+}
+
+/// Dispatch a local request. No borrowed pointer crosses the channel.
+/// # Safety
+/// Strings must be NUL-terminated UTF-8. Input must cover len bytes. The callback
+/// must consume the borrowed output synchronously and must not unwind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggfm_server_dispatch(
+    method: *const c_char, path: *const c_char, capability: *const c_char,
+    sequence: u64, seconds: i64, offset: i32, data: *const u8, len: usize,
+    output: Option<extern "C" fn(*mut c_void, *const u8, usize)>, context: *mut c_void,
+) -> i32 {
+    let Some(output) = output else { return -1 };
+    if method.is_null() || path.is_null() || capability.is_null() ||
+        len > 2 * 1024 * 1024 || (len != 0 && data.is_null()) {
+        return -1;
+    }
+    let Ok(method) = unsafe { CStr::from_ptr(method) }.to_str() else { return -1 };
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else { return -1 };
+    let Ok(capability) = unsafe { CStr::from_ptr(capability) }.to_str() else { return -1 };
+    let Ok(method) = method.parse() else { return -1 };
+    let body = if len == 0 { Vec::new() } else {
+        unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+    };
+    let request = ggfm_transport_http::LocalRequest {
+        method, path: path.into(), capability: capability.into(), body, sequence, seconds, offset,
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    {
+        let guard = state().lock().unwrap();
+        let Some(runtime) = guard.as_ref() else { return -2 };
+        if runtime.control.send(Control::Dispatch(request, tx)).is_err() { return -2; }
+    }
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok((code, bytes))) => {
+            output(context, bytes.as_ptr(), bytes.len());
+            i32::from(code)
+        }
+        Ok(Err(error)) => {
+            boot_log(format!("[ERROR] local dispatch: {error}"));
+            -3
+        }
+        Err(_) => -4,
+    }
 }

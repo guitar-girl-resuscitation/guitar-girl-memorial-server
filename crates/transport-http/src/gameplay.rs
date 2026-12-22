@@ -746,15 +746,19 @@ pub async fn execute(
             if let Some(device) = request.string("Device_uuid").filter(|s| !s.is_empty() && s.len() <= 256) {
                 snapshot.device_uuid = device.to_owned();
             }
+            project_unlocked_skills(&mut snapshot, &state.master.skills);
             Some(player_response(spec, &snapshot, clock)?)
         }
         "userLoad" => {
             let usn = session.identity.usn;
-            let snapshot = state
+            let mut snapshot = state
                 .database
                 .execute(move |database| database.player_snapshot(usn))
                 .await?;
             let include_area = request.string("Type") != Some("buff");
+            if include_area {
+                project_unlocked_skills(&mut snapshot, &state.master.skills);
+            }
             Some(player_response_projected(spec, &snapshot, include_area, clock)?)
         }
         "getChoiceUser" => {
@@ -3552,6 +3556,30 @@ async fn record_noop(state: &AppState, mutation: RpcMutation) -> Result<(), Game
         .map_err(Into::into)
 }
 
+// Full loads expose the same chapter-specific gates as purchase_content.
+// Rebuild only the wire membership. Existing levels and activation timers
+// stay in the save, including those from older, prematurely unlocked slots.
+fn project_unlocked_skills(snapshot: &mut PlayerSnapshot, skills: &[ggfm_master_data::SkillRow]) {
+    if skills.is_empty() {
+        return;
+    }
+    snapshot.owned_content.retain(|item| item.kind != ContentKind::Skill);
+    for skill in skills {
+        let unlocked = snapshot.content_levels.iter().any(|row| {
+            row.kind == ContentKind::Character
+                && row.content_id == i64::from(skill.area)
+                && row.level >= skill.unlock_level
+        });
+        if unlocked {
+            snapshot.owned_content.push(ggfm_domain::OwnedContentSnapshot {
+                kind: ContentKind::Skill,
+                area: skill.area,
+                content_id: skill.id,
+            });
+        }
+    }
+}
+
 fn player_response(
     spec: &ggfm_protocol::RpcSpec,
     snapshot: &PlayerSnapshot,
@@ -5514,6 +5542,58 @@ mod tests {
             captured_request.string("Game_type"),
             Some(GAME_DATA_RESPONSE_KEY)
         );
+    }
+
+    #[test]
+    fn skill_visibility_follows_each_character_and_preserves_old_levels() {
+        use ggfm_domain::ContentLevelSnapshot;
+        let mut db = Database::open_memory().unwrap();
+        let identity = db.ensure_default_slot(1_788_360_000).unwrap();
+        let clock = DeviceClock::new(1_788_360_000, 0).unwrap();
+        db.begin_login(b"skill-visibility", clock).unwrap();
+        let mut save = db.player_snapshot(identity.usn).unwrap();
+        let skill = |id, area, unlock_level| ggfm_master_data::SkillRow {
+            id, area, unlock_level, max_level: 20, currency: "CP".into(),
+            base_cost: 100, cost_increase: 20.0, cooldown_seconds: 600.0,
+        };
+        let rows = [skill(1, 1, 100), skill(2, 1, 300), skill(3, 1, 500),
+                    skill(4, 1, 1), skill(21, 2, 100), skill(24, 2, 1)];
+        let visible = |save: &PlayerSnapshot| save.owned_content.iter()
+            .filter(|row| row.kind == ContentKind::Skill)
+            .map(|row| row.content_id).collect::<Vec<_>>();
+        assert_eq!(visible(&save), [4]);
+        // Simulate a legacy save with Shining Heart instead of Skill Reset.
+        save.owned_content.iter_mut().find(|r| r.kind == ContentKind::Skill).unwrap().content_id = 1;
+        save.content_levels.retain(|r| r.kind != ContentKind::Skill);
+        save.content_levels.push(ContentLevelSnapshot {
+            kind: ContentKind::Skill, content_id: 1, level: 7, reward_level: 0,
+        });
+        save.content_levels.push(ContentLevelSnapshot {
+            kind: ContentKind::Character, content_id: 2, level: 99, reward_level: 0,
+        });
+        for (level, expected) in [(2, vec![4,24]), (99, vec![4,24]), (100, vec![1,4,24]),
+                (299, vec![1,4,24]), (300, vec![1,2,4,24]), (500, vec![1,2,3,4,24])] {
+            save.content_levels.iter_mut().find(|r| r.kind == ContentKind::Character &&
+                r.content_id == 1).unwrap().level = level;
+            project_unlocked_skills(&mut save, &rows);
+            assert_eq!(visible(&save), expected);
+        }
+        save.content_levels.iter_mut().find(|r| r.kind == ContentKind::Character &&
+            r.content_id == 2).unwrap().level = 100;
+        project_unlocked_skills(&mut save, &rows);
+        let schema = ProtocolSchema::embedded();
+        let field = |ty: &str, name: &str| schema.type_spec(ty).unwrap().fields.iter()
+            .find(|f| f.name == name).unwrap().id;
+        let contents = user_contents(&save, clock).unwrap();
+        let skills = struct_fields(&contents).unwrap().iter()
+            .find(|f| f.id == field("user_model::UserContentsData", "User_skill")).unwrap();
+        let Value::List { values, .. } = &skills.value else { panic!() };
+        let levels = values.iter().map(|value| {
+            let fields = struct_fields(value).unwrap();
+            (field_integer(fields, field("user_model::UserSkill", "I_id")).unwrap(),
+             field_integer(fields, field("user_model::UserSkill", "I_Level")).unwrap())
+        }).collect::<Vec<_>>();
+        assert_eq!(levels, [(1,7), (2,1), (3,1), (4,1), (21,1), (24,1)]);
     }
 
     #[test]

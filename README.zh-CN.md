@@ -14,12 +14,12 @@
 | [Patch](https://github.com/guitar-girl-resuscitation/guitar-girl-memorial-patch) | 自有客户端集成、纪念版界面、身份隔离与有校验的变换规则 |
 | [Patcher](https://github.com/guitar-girl-resuscitation/guitar-girl-memorial-patcher) | CLI / 网页打包、原包验证、资源提取、签名和下载 |
 
-游戏运行时，修改后的 Unity 客户端通过带认证的本机回环连接内建 Rust 服务端。补丁网站**不是游戏服务器**，游玩时不需要它持续在线。
+游戏运行时，修改后的 Unity 客户端在进程内调用内建 Rust 服务端，保留会话认证，无需监听端口。补丁网站**不是游戏服务器**，游玩时不需要它持续在线。
 
 ## 架构
 
 ```text
-Unity 客户端 → Patch → 带认证的本机 HTTP / Thrift
+Unity 客户端 → Patch → 进程内 Thrift 路由与会话认证
                          ↓
                      Rust handlers
                      ├─ SQLite：按 USN 隔离的玩家状态

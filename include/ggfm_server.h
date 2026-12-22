@@ -15,6 +15,11 @@ int32_t ggfm_server_start(const char *data_dir_utf8, void *android_asset_manager
                           int64_t device_unix_seconds,
                           int32_t utc_offset_minutes,
                           const char *capability_utf8);
+int32_t ggfm_server_start_local(const char *, void *, int64_t, int32_t, const char *);
+int32_t ggfm_server_dispatch(const char *method, const char *path, const char *capability,
+                             uint64_t seq, int64_t seconds, int32_t offset,
+                             const uint8_t *data, size_t len,
+                             void (*output)(void *, const uint8_t *, size_t), void *context);
 const char *ggfm_server_endpoint(void);
 int32_t ggfm_server_begin_login(int64_t device_unix_seconds, int32_t utc_offset_minutes);
 int64_t ggfm_server_active_usn(void);

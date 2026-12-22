@@ -264,32 +264,31 @@ impl Database {
             ),
             [usn],
         )?;
-        // These seven row-1 records are present in a fresh complete login.
-        // The production capture gives every one of them level 1 and keeps
-        // the independently claimed bonus level at 0.
-        for kind in [
-            "character",
-            "costume",
-            "guitar",
-            "music",
-            "prop",
-            "skill",
-            "unit",
+        // The 8.0.0 UserSkill seed is Skill Reset (4). Shining Heart (1)
+        // becomes available only when the CH1 character reaches level 100.
+        for (kind, id) in [
+            ("character", 1),
+            ("costume", 1),
+            ("guitar", 1),
+            ("music", 1),
+            ("prop", 1),
+            ("skill", 4),
+            ("unit", 1),
         ] {
             tx.execute(
                 concat!(
                     "INSERT INTO owned_content(usn,kind,area,content_id,acquired_at,source) ",
-                    "VALUES(?1,?2,1,1,?3,'initial')"
+                    "VALUES(?1,?2,1,?3,?4,'initial')"
                 ),
-                params![usn, kind, now],
+                params![usn, kind, id, now],
             )?;
             tx.execute(
                 concat!(
                     "INSERT INTO content_levels(",
                     "usn,kind,content_id,level,reward_level",
-                    ") VALUES(?1,?2,1,1,?3)"
+                    ") VALUES(?1,?2,?3,1,0)"
                 ),
-                params![usn, kind, 0_i64],
+                params![usn, kind, id],
             )?;
         }
         for kind in CurrencyKind::ALL {

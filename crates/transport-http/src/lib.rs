@@ -102,6 +102,7 @@ pub(crate) struct AppState {
 }
 
 pub struct ServerHandle {
+    router: Router,
     pub endpoint: String,
     pub capability: String,
     pub session: Arc<Mutex<Option<LoginSession>>>,
@@ -111,7 +112,50 @@ pub struct ServerHandle {
     progress: Option<StartupProgressSink>,
 }
 
+pub struct LocalRequest {
+    pub path: String,
+    pub method: Method,
+    pub body: Vec<u8>,
+    pub capability: String,
+    pub sequence: u64,
+    pub seconds: i64,
+    pub offset: i32,
+}
+
 impl ServerHandle {
+    // Same extractors, session checks, sequencing and handlers as the HTTP transport.
+    pub async fn dispatch(&self, input: LocalRequest) -> Result<(u16, Bytes), String> {
+        use tower::ServiceExt;
+        if !input.path.starts_with('/') || input.path.starts_with("//") || input.path.len() > 8192 {
+            return Err("invalid local path".into());
+        }
+        let head = input.method == Method::HEAD;
+        let mut builder = Request::builder()
+            .method(input.method)
+            .uri(&input.path)
+            .header(SESSION_HEADER, input.capability)
+            .header(DEVICE_TIME_HEADER, input.seconds)
+            .header(UTC_OFFSET_HEADER, input.offset);
+        if input.sequence != 0 {
+            builder = builder.header(REQUEST_SEQ_HEADER, input.sequence);
+        }
+        if input.path.starts_with("/memorial/") {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder.body(Body::from(input.body)).map_err(|e| e.to_string())?;
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        // The local ABI has no header channel. HEAD returns only the ASCII length.
+        if head && status == 200 {
+            let length = response.headers().get(axum::http::header::CONTENT_LENGTH)
+                .ok_or("local asset length unavailable")?;
+            return Ok((status, Bytes::copy_from_slice(length.as_bytes())));
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+            .await.map_err(|e| e.to_string())?;
+        Ok((status, bytes))
+    }
+
     pub fn shutdown(&mut self) {
         if let Some(sender) = self.shutdown.take() {
             let _ = sender.send(());
@@ -274,7 +318,46 @@ fn open_database_with_recovery(path: &FsPath, now: i64) -> Result<DatabaseActor,
     ))
 }
 
+fn routes(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/memorial/notice/{locale}", get(memorial_notice))
+        .route("/memorial/v1/session", get(current_session))
+        .route("/memorial/v1/events/teacher-ad", get(teacher_ad_event))
+        .route("/memorial/v1/events/skill-reset-ad", post(skill_reset_ad_event))
+        .route("/memorial/v1/slots", get(list_slots).post(create_slot))
+        .route(
+            "/memorial/v1/slots/{usn}",
+            axum::routing::delete(delete_slot),
+        )
+        .route("/memorial/v1/slots/{usn}/select", post(select_slot))
+        .route("/memorial/v1/legacy-items", get(list_legacy_items))
+        .route("/memorial/v1/exchange/{kind}", post(exchange_currency))
+        .route("/memorial/v1/currency/{kind}/remove", post(remove_currency))
+        .route(
+            "/memorial/v1/legacy-items/{kind}/{area}/{id}/mail",
+            post(send_legacy_item),
+        )
+        .route(
+            "/memorial/v1/currency/{kind}/mail",
+            post(send_currency_mail),
+        )
+        .route("/memorial/v1/star-pass", get(list_star_passes))
+        .route(
+            "/memorial/v1/star-pass/{season}/select",
+            post(select_star_pass),
+        )
+        .route("/{category}/{rpc}/{locale}/", post(legacy_rpc))
+        .fallback(packaged_asset)
+        .layer(middleware::from_fn(log_request_head))
+        .with_state(state)
+}
+
 pub async fn start(config: ServerConfig) -> Result<ServerHandle, String> {
+    start_with_transport(config, false).await
+}
+
+pub async fn start_with_transport(config: ServerConfig, in_process: bool) -> Result<ServerHandle, String> {
     startup_progress(&config, "[INFO] master: opening read-only catalog; validating integrity and required tables");
     let mut master = MasterData::open_read_only(&config.master_data_path)
         .and_then(|master| master.load_catalog())
@@ -337,15 +420,16 @@ pub async fn start(config: ServerConfig) -> Result<ServerHandle, String> {
     let capability_hash: Arc<[u8]> =
         Arc::from(Sha256::digest(config.capability.as_bytes()).to_vec());
     let session = Arc::new(Mutex::new(None));
-    startup_progress(&config, "[INFO] transport: binding random IPv4 loopback port");
-    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .await
-        .map_err(|error| {
-            startup_progress(&config, &format!("[ERROR] transport: local bind failed: {error}"));
-            error.to_string()
-        })?;
-    let address = listener.local_addr().map_err(|error| error.to_string())?;
-    let endpoint: Arc<str> = Arc::from(format!("http://{address}"));
+    let (listener, endpoint): (_, Arc<str>) = if in_process {
+        // Port zero is a routing marker for Unity, never a listening socket.
+        (None, Arc::from("http://127.0.0.1:0"))
+    } else {
+        startup_progress(&config, "[INFO] transport: binding random IPv4 loopback port");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await.map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        (Some(listener), Arc::from(format!("http://{address}")))
+    };
     let state = AppState {
         database,
         master: Arc::new(master),
@@ -356,57 +440,31 @@ pub async fn start(config: ServerConfig) -> Result<ServerHandle, String> {
         asset_source: config.asset_source.clone(),
         startup_notice_emitted: Arc::new(AtomicBool::new(false)),
     };
-    let app = Router::new()
-        .route("/healthz", get(health))
-        .route("/memorial/notice/{locale}", get(memorial_notice))
-        .route("/memorial/v1/session", get(current_session))
-        .route("/memorial/v1/events/teacher-ad", get(teacher_ad_event))
-        .route("/memorial/v1/events/skill-reset-ad", post(skill_reset_ad_event))
-        .route("/memorial/v1/slots", get(list_slots).post(create_slot))
-        .route(
-            "/memorial/v1/slots/{usn}",
-            axum::routing::delete(delete_slot),
-        )
-        .route("/memorial/v1/slots/{usn}/select", post(select_slot))
-        .route("/memorial/v1/legacy-items", get(list_legacy_items))
-        .route("/memorial/v1/exchange/{kind}", post(exchange_currency))
-        .route("/memorial/v1/currency/{kind}/remove", post(remove_currency))
-        .route(
-            "/memorial/v1/legacy-items/{kind}/{area}/{id}/mail",
-            post(send_legacy_item),
-        )
-        .route(
-            "/memorial/v1/currency/{kind}/mail",
-            post(send_currency_mail),
-        )
-        .route("/memorial/v1/star-pass", get(list_star_passes))
-        .route(
-            "/memorial/v1/star-pass/{season}/select",
-            post(select_star_pass),
-        )
-        .route("/{category}/{rpc}/{locale}/", post(legacy_rpc))
-        .fallback(packaged_asset)
-        .layer(middleware::from_fn(log_request_head))
-        .with_state(state.clone());
-    let (shutdown, receiver) = oneshot::channel();
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = receiver.await;
-            })
-            .await
-        {
-            tracing::error!(%error, "embedded memorial server stopped unexpectedly");
-        }
-    });
-    startup_progress(&config, &format!("[INFO] transport: listening at {endpoint}; session authentication required"));
+    let app = routes(state.clone());
+    let shutdown = if let Some(listener) = listener {
+        let (shutdown, receiver) = oneshot::channel();
+        let network = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, network)
+                .with_graceful_shutdown(async { let _ = receiver.await; }).await
+            {
+                tracing::error!(%error, "embedded memorial server stopped unexpectedly");
+            }
+        });
+        startup_progress(&config, &format!("[INFO] transport: listening at {endpoint}; session authentication required"));
+        Some(shutdown)
+    } else {
+        startup_progress(&config, "[INFO] transport: in-process router ready; no TCP listener");
+        None
+    };
     Ok(ServerHandle {
+        router: app,
         endpoint: endpoint.to_string(),
         capability: config.capability,
         session,
         state,
         database_path: config.database_path,
-        shutdown: Some(shutdown),
+        shutdown,
         progress: config.progress,
     })
 }
@@ -2099,16 +2157,50 @@ mod tests {
             })
             .await
             .unwrap();
+        struct TestBundle;
+        impl AssetSource for TestBundle {
+            fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok((name == "AssetBundles/Android/test.ab").then(|| vec![0, 0xff, 42]))
+            }
+        }
         let state = AppState {
             database: database.clone(),
             master: Arc::new(MasterCatalog::default()),
             session: Arc::new(Mutex::new(Some(session))),
             capability: Arc::from("http-coverage"),
             capability_hash: Arc::from(Vec::<u8>::new()),
-            endpoint: Arc::from("http://127.0.0.1:1"),
-            asset_source: None,
+            endpoint: Arc::from("http://127.0.0.1:0"),
+            asset_source: Some(Arc::new(TestBundle)),
             startup_notice_emitted: Arc::new(AtomicBool::new(false)),
         };
+
+        let local = ServerHandle {
+            router: routes(state.clone()),
+            endpoint: state.endpoint.to_string(),
+            capability: state.capability.to_string(),
+            session: state.session.clone(),
+            state: state.clone(),
+            database_path: path.clone(),
+            shutdown: None,
+            progress: None,
+        };
+        let probe = |cap: &str| LocalRequest {
+            path: "/memorial/v1/session".into(), method: Method::GET, body: vec![],
+            capability: cap.into(), sequence: 0, seconds: 1788360100, offset: 0,
+        };
+        assert_eq!(local.dispatch(probe("wrong")).await.unwrap().0, 401);
+        assert_eq!(local.dispatch(probe("http-coverage")).await.unwrap().0, 200);
+        let mut invalid = probe("http-coverage");
+        invalid.path = "//example.invalid/".into();
+        assert!(local.dispatch(invalid).await.is_err());
+        for (method, expected) in [(Method::HEAD, &b"3"[..]), (Method::GET, &[0, 0xff, 42][..])] {
+            let mut asset = probe("http-coverage");
+            asset.path = "/AssetBundles//AssetBundles/Android/test.ab".into();
+            asset.method = method;
+            let (status, bytes) = local.dispatch(asset).await.unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(bytes.as_ref(), expected);
+        }
 
         for (index, rpc) in RpcName::ALL.into_iter().enumerate() {
             let raw = write_struct(&[
@@ -2132,32 +2224,16 @@ mod tests {
                 .append_pair("call", form_call)
                 .append_pair("tapsonic_data", &encoded)
                 .finish();
-            let mut headers = HeaderMap::new();
-            headers.insert(SESSION_HEADER, "http-coverage".parse().unwrap());
-            headers.insert(REQUEST_SEQ_HEADER, (index + 1).to_string().parse().unwrap());
-            headers.insert(DEVICE_TIME_HEADER, "1788360100".parse().unwrap());
-            headers.insert(UTC_OFFSET_HEADER, "0".parse().unwrap());
-
-            let response = legacy_rpc(
-                State(state.clone()),
-                Path((
-                    rpc.category().to_owned(),
-                    form_call.to_owned(),
-                    "en".to_owned(),
-                )),
-                headers,
-                Bytes::from(body),
-            )
-            .await;
-            assert_eq!(
-                response.status(),
-                StatusCode::OK,
-                "{} must complete at the original HTTP boundary",
-                rpc.as_str()
-            );
-            let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
-                .await
-                .unwrap();
+            let (status, body) = local.dispatch(LocalRequest {
+                path: format!("/{}/{form_call}/en/", rpc.category()),
+                method: Method::POST,
+                body: body.into_bytes(),
+                capability: "http-coverage".into(),
+                sequence: (index + 1) as u64,
+                seconds: 1788360100,
+                offset: 0,
+            }).await.unwrap();
+            assert_eq!(status, 200, "routing {}", rpc.as_str());
             let encoded = std::str::from_utf8(&body).unwrap();
             let decoded = decode_transport(encoded)
                 .unwrap_or_else(|error| panic!("{} transport: {error}", rpc.as_str()));
@@ -2186,6 +2262,7 @@ mod tests {
             }
         }
 
+        drop(local);
         drop(state);
         drop(database);
         std::fs::remove_file(path).unwrap();

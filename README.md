@@ -14,12 +14,12 @@ This repository builds a server component, **not an installable game**. Players 
 | [Patch](https://github.com/guitar-girl-resuscitation/guitar-girl-memorial-patch) | Original client integration, memorial UI, identity isolation and verified transformation rules |
 | [Patcher](https://github.com/guitar-girl-resuscitation/guitar-girl-memorial-patcher) | CLI/web packaging, source verification, resource extraction, signing and downloads |
 
-At runtime, the patched Unity client talks to the embedded Rust server over authenticated loopback. The patching website is **not** a game server and does not need to stay online for play.
+At runtime, the patched Unity client talks to the embedded Rust server through an authenticated in-process router. The patching website is **not** a game server and does not need to stay online for play.
 
 ## Architecture
 
 ```text
-Unity client → Patch → authenticated local HTTP / Thrift
+Unity client → Patch → authenticated in-process Thrift
                          ↓
                     Rust handlers
                     ├─ SQLite: USN-scoped player state
@@ -34,7 +34,7 @@ Unity client → Patch → authenticated local HTTP / Thrift
 | `persistence-sqlite` | Transactions, migrations, identity isolation and recovery |
 | `master-data` | Read-only client-derived master data |
 | `policy-memorial` | Versioned memorial balance rules |
-| `transport-http` | Local HTTP and game/PMang compatibility routes |
+| `transport-http` | Shared routes for in-process gameplay and desktop HTTP debugging |
 | `android-ffi` | Stable C ABI used by the client bootstrap |
 | `server-cli` | Desktop protocol/debugging host |
 | `contract-tests` | Wire and behavior regression tests |
