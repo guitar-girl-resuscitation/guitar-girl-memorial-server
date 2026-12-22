@@ -2949,6 +2949,20 @@ impl Database {
         })
     }
 
+    /// A manual balance correction is not a purchase or a quest event.
+    pub fn remove_currency(
+        &mut self, mutation: &RpcMutation, kind: CurrencyKind, count: i32,
+    ) -> Result<(f64, f64), StoreError> {
+        if count <= 0 || !matches!(kind, CurrencyKind::Candy | CurrencyKind::Chocolate) {
+            return Err(DomainError::InvalidAmount.into());
+        }
+        self.commit_rpc_mutation(mutation, |tx| {
+            let usn = mutation.identity.usn;
+            debit_balance(tx, usn, kind, f64::from(count))?;
+            currency_balances(tx, usn)
+        })
+    }
+
     /// A memorial exchange spends 50 units and grants one of the other currency.
     /// The guide observes the debit only after it succeeds, in the same transaction.
     pub fn exchange_currency(&mut self, mutation: &RpcMutation, spend: CurrencyKind) -> Result<(f64, f64), StoreError> {
@@ -3797,6 +3811,17 @@ fn deduct_currency(
     if amount == 0.0 {
         return Ok(());
     }
+    debit_balance(tx, usn, kind, amount)?;
+    match kind {
+        CurrencyKind::Candy => guide::record(tx, usn, "SpendCandyCount", amount),
+        CurrencyKind::Chocolate => guide::record(tx, usn, "SpendChochoCount", amount),
+        _ => Ok(()),
+    }
+}
+
+fn debit_balance(
+    tx: &rusqlite::Transaction<'_>, usn: Usn, kind: CurrencyKind, amount: f64,
+) -> Result<(), StoreError> {
     let changed = tx.execute(
         "UPDATE currencies SET amount=amount-?1 WHERE usn=?2 AND kind=?3 AND amount>=?1",
         params![amount, usn, kind.key()],
@@ -3804,11 +3829,7 @@ fn deduct_currency(
     if changed == 0 {
         return Err(DomainError::InsufficientBalance.into());
     }
-    match kind {
-        CurrencyKind::Candy => guide::record(tx, usn, "SpendCandyCount", amount),
-        CurrencyKind::Chocolate => guide::record(tx, usn, "SpendChochoCount", amount),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn grant_fan_reward(

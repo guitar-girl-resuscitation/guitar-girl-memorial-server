@@ -1,4 +1,31 @@
 #[test]
+fn manual_removal_is_atomic_scoped_and_not_quest_spending() {
+    let (mut db, user) = setup();
+    let other = db.create_slot("Second", 100).unwrap();
+    let session = db.begin_login(b"remove-test", DeviceClock::new(500, 0).unwrap()).unwrap();
+    let call = |seq| RpcMutation {
+        nonce: session.nonce, identity: user.clone(), request_seq: seq,
+        rpc: "memorial.removeCurrency".into(), idempotency_key: format!("remove:{seq}"), committed_at: 500 + seq,
+    };
+    db.connection.execute("INSERT INTO follower_quests(usn,chain_id,stage_id,updated_at) VALUES(?1,1,8,500)", [user.usn]).unwrap();
+    db.configure_guide_targets(vec![(8,3,"SpendCandyCount".into(),50.0)]).unwrap();
+    db.grant_currency(user.usn, CurrencyKind::Candy, 120.0, "seed-candy", 500).unwrap();
+    db.grant_currency(user.usn, CurrencyKind::Chocolate, 40.0, "seed-chocolate", 500).unwrap();
+    db.grant_currency(other.usn, CurrencyKind::Candy, 70.0, "other", 500).unwrap();
+    for count in [-1,0,121] {
+        assert!(db.remove_currency(&call(1),CurrencyKind::Candy,count).is_err());
+    }
+    assert!(db.remove_currency(&call(1),CurrencyKind::Fans,1).is_err());
+    for _ in 0..2 {
+        assert_eq!(db.remove_currency(&call(1),CurrencyKind::Candy,50).unwrap(),(40.0,70.0));
+    }
+    assert_eq!(db.remove_currency(&call(2),CurrencyKind::Chocolate,40).unwrap(),(0.0,70.0));
+    assert_eq!(db.remove_currency(&call(3),CurrencyKind::Candy,70).unwrap(),(0.0,0.0));
+    assert_eq!(db.currency(other.usn,CurrencyKind::Candy).unwrap(),70.0);
+    assert_eq!(db.player_snapshot(user.usn).unwrap().follower_quests.last().unwrap().condition_values,[0.0;3]);
+}
+
+#[test]
 fn late_guide_events_are_scoped_capped_and_recover_prior_pack_orders() {
     let (mut db, player) = setup();
     let other = db.create_slot("Other", 100).unwrap();

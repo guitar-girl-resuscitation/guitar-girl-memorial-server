@@ -370,6 +370,7 @@ pub async fn start(config: ServerConfig) -> Result<ServerHandle, String> {
         .route("/memorial/v1/slots/{usn}/select", post(select_slot))
         .route("/memorial/v1/legacy-items", get(list_legacy_items))
         .route("/memorial/v1/exchange/{kind}", post(exchange_currency))
+        .route("/memorial/v1/currency/{kind}/remove", post(remove_currency))
         .route(
             "/memorial/v1/legacy-items/{kind}/{area}/{id}/mail",
             post(send_legacy_item),
@@ -1253,6 +1254,32 @@ async fn exchange_currency(State(state): State<AppState>, Path(kind): Path<Strin
             runtime_log(&format!("diag memorial exchange event={event} spent=50 received=1"));
             Json(serde_json::json!({"chocolate":chocolate,"candy":candy})).into_response()
         }
+        Err(StoreError::Domain(ggfm_domain::DomainError::InsufficientBalance)) =>
+            (StatusCode::UNPROCESSABLE_ENTITY, "insufficient balance").into_response(),
+        Err(error) => admin_mutation_error(error),
+    }
+}
+
+async fn remove_currency(
+    State(state): State<AppState>, Path(kind): Path<String>, headers: HeaderMap,
+    Json(request): Json<CurrencyMailRequest>,
+) -> Response {
+    if !authorized(&state, &headers) { return StatusCode::UNAUTHORIZED.into_response(); }
+    let currency = match kind.as_str() {
+        "candy" => CurrencyKind::Candy,
+        "chocolate" => CurrencyKind::Chocolate,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let Ok(amount) = parse_currency_amount(currency, &request.amount) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (_, _, mutation) = match admin_write_context(&state, &headers, "memorial.removeCurrency").await {
+        Ok(context) => context, Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    let result = state.database.execute(move |db| db.remove_currency(&mutation, currency, amount as i32)).await;
+    runtime_log(&format!("diag memorial removeCurrency kind={kind} amount={amount} ok={}",result.is_ok()));
+    match result {
+        Ok((chocolate,candy)) => Json(serde_json::json!({"chocolate":chocolate,"candy":candy})).into_response(),
         Err(StoreError::Domain(ggfm_domain::DomainError::InsufficientBalance)) =>
             (StatusCode::UNPROCESSABLE_ENTITY, "insufficient balance").into_response(),
         Err(error) => admin_mutation_error(error),
