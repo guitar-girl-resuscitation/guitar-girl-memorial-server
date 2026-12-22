@@ -2477,6 +2477,18 @@ impl Database {
                 "UPDATE user_core SET last_save_time=?1 WHERE usn=?2",
                 params![mutation.committed_at, mutation.identity.usn],
             )?;
+            // Only acknowledge a full profile save, never a partial skill or
+            // inventory update. Readers see this marker only after COMMIT.
+            if patch.core.is_some()
+                && (1..=2).all(|id| patch.areas.iter().any(|area| area.area == id))
+            {
+                tx.execute(
+                    "INSERT INTO state_revisions(usn,partition,revision,last_request_seq,updated_at)
+                     VALUES(?1,'unity-save',1,?2,?3) ON CONFLICT(usn,partition) DO UPDATE SET
+                     revision=revision+1,last_request_seq=excluded.last_request_seq,updated_at=excluded.updated_at",
+                    params![mutation.identity.usn, mutation.request_seq, mutation.committed_at],
+                )?;
+            }
             Ok("Y".to_owned())
         })
     }
@@ -4124,6 +4136,7 @@ mod tests {
                 }).collect(), ..Default::default()
             };
             db.merge_user_save(&mutation, &patch, "test", 10, &[]).unwrap();
+            assert_eq!(db.state_revision(identity.usn, "unity-save").unwrap(), (seq + 1) / 2);
             let snapshot = db.player_snapshot(identity.usn).unwrap();
             assert_eq!(snapshot.currency(CurrencyKind::Ch1Like), likes.parse::<f64>().unwrap());
             assert_eq!(snapshot.currency(CurrencyKind::Ch2Like), likes.parse::<f64>().unwrap());
@@ -4138,6 +4151,7 @@ mod tests {
             let partial_mutation = RpcMutation { request_seq: seq + 1,
                 idempotency_key: format!("v8-partial:{seq}"), ..mutation.clone() };
             db.merge_user_save(&partial_mutation, &partial, "", 10, &[]).unwrap();
+            assert_eq!(db.state_revision(identity.usn, "unity-save").unwrap(), (seq + 1) / 2);
             let snapshot = db.player_snapshot(identity.usn).unwrap();
             assert_eq!(snapshot.currency(CurrencyKind::Ch1Like), likes.parse::<f64>().unwrap());
             assert_eq!(snapshot.currency(CurrencyKind::Ch2Like), likes.parse::<f64>().unwrap());

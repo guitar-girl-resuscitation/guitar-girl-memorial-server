@@ -323,6 +323,7 @@ fn routes(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/memorial/notice/{locale}", get(memorial_notice))
         .route("/memorial/v1/session", get(current_session))
+        .route("/memorial/v1/balances", get(panel_balances))
         .route("/memorial/v1/events/teacher-ad", get(teacher_ad_event))
         .route("/memorial/v1/events/skill-reset-ad", post(skill_reset_ad_event))
         .route("/memorial/v1/slots", get(list_slots).post(create_slot))
@@ -1062,6 +1063,25 @@ async fn current_session(State(state): State<AppState>, headers: HeaderMap) -> R
         master_source_tables: state.master.metadata.source_table_count,
     })
     .into_response()
+}
+
+async fn panel_balances(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(session) = state.session.lock().await.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let usn = session.identity.usn;
+    match state.database.execute(move |db| {
+        Ok((db.currency(usn, CurrencyKind::Chocolate)?, db.currency(usn, CurrencyKind::Candy)?,
+            db.state_revision(usn, "unity-save")?))
+    }).await {
+        Ok((chocolate, candy, revision)) => Json(serde_json::json!({
+            "chocolate": chocolate, "candy": candy, "saveRevision": revision
+        })).into_response(),
+        Err(error) => internal_error(error),
+    }
 }
 
 async fn teacher_ad_event(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2190,6 +2210,17 @@ mod tests {
         };
         assert_eq!(local.dispatch(probe("wrong")).await.unwrap().0, 401);
         assert_eq!(local.dispatch(probe("http-coverage")).await.unwrap().0, 200);
+        for (key, expected) in [("wrong", 401), ("http-coverage", 200)] {
+            let mut wallet = probe(key);
+            wallet.path = "/memorial/v1/balances".into();
+            let (status, body) = local.dispatch(wallet).await.unwrap();
+            assert_eq!(status, expected);
+            if status == 200 {
+                let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(data["chocolate"], 0.0);
+                assert_eq!(data["candy"], 0.0);
+            }
+        }
         let mut invalid = probe("http-coverage");
         invalid.path = "//example.invalid/".into();
         assert!(local.dispatch(invalid).await.is_err());
