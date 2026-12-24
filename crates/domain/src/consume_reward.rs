@@ -8,6 +8,22 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default)]
 pub struct RewardRules {
     pub costume_fan_bonuses: BTreeMap<i64, (i32, f32)>,
+    pub follower_profiles: BTreeMap<i64, i64>,
+    /// Profile ID -> (level, cumulative XP threshold, incremental candy).
+    pub profile_levels: BTreeMap<i64, Vec<(i32, i64, i32)>>,
+}
+
+impl RewardRules {
+    pub fn profile_candy(&self, id: i64, level: i32) -> i32 {
+        Self::encore_bonus(self.profile_levels.get(&id).map_or(&[], Vec::as_slice), level)
+    }
+
+    pub fn encore_bonus(levels: &[(i32, i64, i32)], level: i32) -> i32 {
+        // Positive entries are permanent milestones. -1 means no new bonus.
+        levels.iter().filter(|(at, _, _)| *at <= level)
+            .map(|(_, _, candy)| (*candy).max(0))
+            .fold(0, i32::saturating_add)
+    }
 }
 
 /// Client 0x1E3FC80 accumulates owned costume bonuses with float32 additions;

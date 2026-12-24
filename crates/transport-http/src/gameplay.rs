@@ -486,25 +486,11 @@ pub async fn execute(
                         .saturating_add(cooldown.max(policy.encore_base_seconds as i64 / 21)),
                 ));
             }
-            let thresholds = state
-                .master
-                .follower_profile_levels
-                .iter()
-                .filter(|row| row.active)
-                .map(|row| {
-                    (
-                        row.profile_id,
-                        row.level,
-                        row.required_exp.max(0.0) as i64,
-                        row.add_candy,
-                    )
-                })
-                .collect();
             let mutation = mutation(session, rpc, sequence, clock, raw_request)?;
             let outcome = state
                 .database
                 .execute(move |database| {
-                    database.claim_music_encore_rewards(&mutation, requested, thresholds)
+                    database.claim_music_encore_rewards(&mutation, requested)
                 })
                 .await?;
             let total = outcome.rewards.iter().map(|(_, value)| *value).sum::<i32>();
@@ -2814,6 +2800,22 @@ fn music_score_wire_value(row: &MusicScoreSnapshot) -> Result<Value, ProtocolEnv
             ),
         ],
     )
+}
+
+pub(super) fn profile_reward_rules(master: &ggfm_master_data::MasterCatalog) -> ggfm_domain::RewardRules {
+    let mut rules = ggfm_domain::RewardRules::default();
+    // A follower in another chapter can refer to the same affection profile.
+    for row in master.game_data.get("Follower").into_iter().flatten() {
+        if master_i64(row, "isactive") == Some(0) { continue; }
+        if let (Some(id), Some(profile)) = (master_i64(row, "id"), master_i64(row, "profileid")) {
+            rules.follower_profiles.insert(id, profile);
+        }
+    }
+    for row in master.follower_profile_levels.iter().filter(|row| row.active) {
+        rules.profile_levels.entry(row.profile_id).or_default()
+            .push((row.level, row.required_exp.max(0.0) as i64, row.add_candy));
+    }
+    rules
 }
 
 fn follower_profile_thresholds(state: &AppState, profile_id: i64) -> Vec<(i32, i64, i32)> {
@@ -5406,6 +5408,72 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, i32, i32) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER extracted from v8"]
+    async fn encore_rpc_matches_single_and_batch_popup_totals() {
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let master = ggfm_master_data::MasterData::open_read_only(&path).unwrap().load_catalog().unwrap();
+        let rules = profile_reward_rules(&master);
+        assert_eq!(rules.follower_profiles[&201], 1);
+        assert_eq!(rules.follower_profiles[&202], 5);
+        assert_eq!(rules.follower_profiles.len(), 23);
+        assert!(!rules.follower_profiles.contains_key(&16));
+        for &id in rules.follower_profiles.values() {
+            for level in 1..=20 {
+                assert_eq!(rules.profile_candy(id, level), level / 5);
+            }
+        }
+        let clock = DeviceClock::new(500, 0).unwrap();
+        let database = DatabaseActor::open(":memory:".into()).unwrap();
+        let session = database.execute(move |db| {
+            db.configure_reward_rules(rules)?;
+            let identity = db.ensure_default_slot(500)?;
+            let session = db.begin_login(b"encore", clock)?;
+            let mutation = |seq| RpcMutation {
+                nonce: session.nonce, identity: identity.clone(), request_seq: seq,
+                rpc: "fixture".into(), idempotency_key: format!("seed:{seq}"), committed_at: 500,
+            };
+            db.grant_package_contents(&mutation(1), &[(ContentKind::Music,1,2),(ContentKind::Music,1,3)], &[])?;
+            let save = UserSavePatch {
+                music_states: [(1,1),(2,1),(3,5)].into_iter().map(|(music_id, id)| MusicStateSavePatch {
+                    music_id, encore_appears: true, encore_follower_id: Some(id),
+                }).collect(),
+                ..Default::default()
+            };
+            db.merge_user_save(&mutation(2), &save, "fixture", 10, &[])?;
+            db.claim_music_encore_rewards(&mutation(3), vec![(1,10,141890,501),(3,10,9350,501)])?;
+            db.merge_user_save(&mutation(4), &save, "fixture", 10, &[])?;
+            Ok(session)
+        }).await.unwrap();
+        let state = AppState {
+            database, master: master.into(), session: Default::default(), capability: "test".into(),
+            capability_hash: Vec::new().into(), endpoint: "http://127.0.0.1:1".into(),
+            asset_source: None, startup_notice_emitted: Default::default(),
+        };
+        let usn = session.identity.usn;
+        for (seq, ids, amounts, bonuses) in [
+            (5, vec![1], vec![14], vec![4]),
+            (6, vec![2,3], vec![14,12], vec![4,2]),
+        ] {
+            let before = state.database.execute(move |db| db.currency(usn, CurrencyKind::Candy)).await.unwrap();
+            let list = |v: Vec<i32>| Value::List {element_type:I32, values:v.into_iter().map(Value::I32).collect()};
+            let req = request("getMusicReward", BTreeMap::from([
+                ("I_levels".into(),list(vec![50;ids.len()])), ("I_ids".into(),list(ids.clone())),
+            ]));
+            let reply = execute(&state,&session,GameplayCall {
+                rpc: RpcName::GetMusicReward, locale:"en", request:&req, clock, sequence:Some(seq), raw_request:&[],
+            }).await.unwrap().unwrap();
+            let total = amounts.iter().sum::<i32>();
+            assert_eq!(nested_field(&reply,1),Some(&Value::I32(total)));
+            assert_eq!(nested_field(&reply,2),Some(&list(ids)));
+            assert_eq!(nested_field(&reply,3),Some(&list(amounts)));
+            assert_eq!(list_values(nested_field(&reply,4)).iter()
+                .map(|p| value_integer(nested_field(p,4)).unwrap()).collect::<Vec<_>>(), bonuses);
+            let after = state.database.execute(move |db| db.currency(usn, CurrencyKind::Candy)).await.unwrap();
+            assert_eq!(after - before, f64::from(total));
+        }
+    }
+
     #[test]
     #[ignore = "requires GGFM_ORIGINAL_MASTER extracted from v8"]
     fn hinted_half_level_party_can_three_star_every_broadcast() {

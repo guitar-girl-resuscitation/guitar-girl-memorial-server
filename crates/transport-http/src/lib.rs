@@ -404,6 +404,7 @@ pub async fn start_with_transport(config: ServerConfig, in_process: bool) -> Res
         costume_fan_bonuses: master.costumes.iter().map(|row| {
             (row.id, (row.area, memorial_costume_fan_bonus(&master, row) as f32))
         }).collect(),
+        ..gameplay::profile_reward_rules(&master)
     };
     database.execute(move |db| db.configure_reward_rules(reward_rules)).await.map_err(|error| error.to_string())?;
     startup_progress(&config, "[INFO] rewards: shared costume bonus catalog ready; original fan reward bonuses retained");

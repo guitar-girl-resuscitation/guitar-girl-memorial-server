@@ -1148,14 +1148,12 @@ impl Database {
         &mut self,
         mutation: &RpcMutation,
         rewards: Vec<(i64, i32, i64, i64)>,
-        profile_level_thresholds: Vec<(i64, i32, i64, i32)>,
     ) -> Result<MusicEncoreRewardOutcome, StoreError> {
-        self.commit_rpc_mutation_with_replay(mutation, |tx| {
+        self.commit_reward_mutation(mutation, |tx, rules| {
             let usn = mutation.identity.usn;
             let mut granted = Vec::new();
             let mut rejected = Vec::new();
             let mut profiles = BTreeMap::new();
-            let mut total_candy = 0_i64;
             for (music_id, gift_amount, profile_exp, ready_at) in rewards {
                 let owned: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM owned_content WHERE usn=?1 AND kind='music' AND content_id=?2)",
@@ -1188,21 +1186,22 @@ impl Database {
                     ),
                     params![usn,music_id,follower_id,ready_at],
                 )?;
-                total_candy = total_candy.saturating_add(i64::from(gift_amount.max(0)));
-                granted.push((to_i32_saturated(music_id), gift_amount.max(0)));
-                if let Some(profile_id) = follower_id.filter(|id| *id > 0) {
-                    let thresholds = profile_level_thresholds
-                        .iter()
-                        .filter(|(candidate, _, _, _)| *candidate == profile_id)
-                        .map(|(_, level, requirement, add_candy)| {
-                            (*level, *requirement, *add_candy)
-                        })
-                        .collect::<Vec<_>>();
-                    let profile =
-                        update_follower_profile(tx, usn, profile_id, profile_exp, &thresholds)?;
-                    profiles.insert(profile_id, profile);
+                let profile_id = follower_id.filter(|id| *id > 0)
+                    .map(|id| rules.follower_profiles.get(&id).copied().unwrap_or(id));
+                if let Some(id) = profile_id {
+                    let levels = rules.profile_levels.get(&id).map_or(&[][..], Vec::as_slice);
+                    let profile = update_follower_profile(tx, usn, id, profile_exp, levels)?;
+                    profiles.insert(id, profile);
                 }
+                granted.push((to_i32_saturated(music_id), gift_amount.max(0), profile_id));
             }
+            // Both popups display the credited total. Claim-all reads the final
+            // profile once per song, even if several songs share a profile.
+            let granted: Vec<_> = granted.into_iter().map(|(music_id, base, profile_id)| {
+                let bonus = profile_id.and_then(|id| profiles.get(&id)).map_or(0, |p| p.add_candy);
+                (music_id, base.saturating_add(bonus))
+            }).collect();
+            let total_candy: i64 = granted.iter().map(|(_, amount)| i64::from(*amount)).sum();
             if total_candy > 0 {
                 tx.execute(
                     "UPDATE currencies SET amount=amount+?1 WHERE usn=?2 AND kind='candy'",
@@ -1232,7 +1231,8 @@ impl Database {
             // A profile without earned affection is implicitly level 1 in the
             // client and tested Rust baseline. The handler validates the master
             // profile/reward first; missing progress must not become a SQL error.
-            let profile = FollowerProfileSnapshot { profile_id, level: profile_level, experience, add_candy: 0 };
+            let profile = FollowerProfileSnapshot { profile_id, level: profile_level, experience,
+                add_candy: rules.profile_candy(profile_id, profile_level) };
             let mut outcomes = Vec::new();
             for (level, rewards) in requested {
                 if level <= 0 || level > profile_level { return Err(DomainError::Locked.into()); }
@@ -1678,7 +1678,7 @@ impl Database {
                     profile_id: row.get(0)?,
                     level: row.get(1)?,
                     experience: row.get(2)?,
-                    add_candy: 0,
+                    add_candy: self.reward_rules.profile_candy(row.get(0)?, row.get(1)?),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3688,13 +3688,12 @@ fn update_follower_profile(
     )?;
     let experience = old_exp.saturating_add(exp_gain.max(0));
     let mut level = old_level.max(1);
-    let mut add_candy = 0;
-    for (candidate, threshold, candy) in levels {
-        if experience >= *threshold && *candidate >= level {
-            level = *candidate;
-            add_candy = *candy;
+    for (candidate, threshold, _) in levels {
+        if experience >= *threshold {
+            level = level.max(*candidate);
         }
     }
+    let add_candy = ggfm_domain::RewardRules::encore_bonus(levels, level);
     tx.execute(
         "UPDATE affection SET experience=?1,level=?2 WHERE usn=?3 AND follower_id=?4",
         params![experience, level, usn, profile_id],
@@ -4069,6 +4068,7 @@ mod tests {
         db.configure_achievement_catalog((1..=10).collect(), 100).unwrap();
         db.configure_reward_rules(ggfm_domain::RewardRules {
             costume_fan_bonuses: [(1, (1, 0.0)), (201, (2, 0.0))].into_iter().collect(),
+            ..Default::default()
         }).unwrap();
         let identity = db.create_slot("One", 100).unwrap();
         (db, identity)
@@ -5320,6 +5320,54 @@ mod tests {
     }
 
     #[test]
+    fn encore_bonus_persists_between_milestones_and_counts_each_accepted_song() {
+        let (mut db, user) = setup();
+        let levels = (1..=20).map(|level| {
+            (level, i64::from(level - 1) * 100, if level % 5 == 0 { 1 } else { -1 })
+        }).collect::<Vec<_>>();
+        for level in 1..=20 {
+            assert_eq!(ggfm_domain::RewardRules::encore_bonus(&levels, level), level / 5);
+        }
+        db.configure_reward_rules(ggfm_domain::RewardRules {
+            follower_profiles: [(201, 1), (202, 5)].into_iter().collect(),
+            profile_levels: [(1, levels.clone()), (5, levels)].into_iter().collect(),
+            ..Default::default()
+        }).unwrap();
+        let session = db.begin_login(b"encore", DeviceClock::new(700, 0).unwrap()).unwrap();
+        let mutation = |seq| RpcMutation {
+            nonce: session.nonce, identity: user.clone(), request_seq: seq,
+            rpc: "getMusicReward".into(), idempotency_key: format!("encore:{seq}"), committed_at: 700 + seq,
+        };
+        for (profile, level, exp) in [(1, 20, 1900), (5, 9, 800)] {
+            db.connection.execute("INSERT INTO affection(usn,follower_id,level,experience) VALUES(?1,?2,?3,?4)",
+                params![user.usn, profile, level, exp]).unwrap();
+        }
+        for (id, follower) in [(1, 1), (2, 201), (3, 5), (4, 202)] {
+            db.connection.execute("INSERT OR IGNORE INTO owned_content(usn,kind,area,content_id,acquired_at,source) VALUES(?1,'music',1,?2,100,'fixture')",
+                params![user.usn, id]).unwrap();
+            db.connection.execute("INSERT INTO music_state(usn,music_id,encore_appears,encore_follower_id,encore_ready_at,ch3_active_until) VALUES(?1,?2,1,?3,0,0)",
+                params![user.usn, id, follower]).unwrap();
+        }
+        let single = db.claim_music_encore_rewards(&mutation(1), vec![(1,10,50,5000)]).unwrap();
+        assert_eq!(single.rewards, [(1,14)]);
+        assert_eq!(single.profiles[0].add_candy, 4);
+        assert_eq!(db.currency(user.usn, CurrencyKind::Candy).unwrap(), 14.0);
+        // Song 1 is on cooldown. Two songs share profile 5 and together reach Lv.10.
+        let batch = || (1..=4).map(|id| (id,10,50,5000)).collect();
+        let all = db.claim_music_encore_rewards(&mutation(2), batch()).unwrap();
+        assert_eq!(all.rejected_music_ids, [1]);
+        assert_eq!(all.rewards, [(2,14),(3,12),(4,12)]);
+        assert_eq!(db.claim_music_encore_rewards(&mutation(2), batch()).unwrap(), all);
+        assert!(db.claim_music_encore_rewards(&mutation(3), batch()).unwrap().rewards.is_empty());
+        db.begin_login(b"restart", DeviceClock::new(800, 0).unwrap()).unwrap();
+        let snapshot = db.player_snapshot(user.usn).unwrap();
+        assert_eq!(snapshot.currency(CurrencyKind::Candy), 52.0);
+        for p in &all.profiles {
+            assert!(snapshot.ch3.profiles.contains(p));
+        }
+    }
+
+    #[test]
     fn candy_rewards_preserve_balance_across_shop_encore_mail_pass_and_save() {
         let (mut db, identity) = setup();
         let session = db.begin_login(b"candy-regression", DeviceClock::new(700, 0).unwrap()).unwrap();
@@ -5343,8 +5391,8 @@ mod tests {
             assert_eq!(db.purchase_rewards(&mutation(seq, "buyShop"), command()).unwrap().candy, expected);
         }
         let encore = mutation(4, "getMusicGift");
-        db.claim_music_encore_rewards(&encore, vec![(1, 7, 0, 5000)], vec![]).unwrap();
-        db.claim_music_encore_rewards(&encore, vec![(1, 7, 0, 5000)], vec![]).unwrap();
+        db.claim_music_encore_rewards(&encore, vec![(1, 7, 0, 5000)]).unwrap();
+        db.claim_music_encore_rewards(&encore, vec![(1, 7, 0, 5000)]).unwrap();
         assert_eq!(db.currency(identity.usn, CurrencyKind::Candy).unwrap(), 247.0);
         db.queue_mail(identity.usn, 700, "test", "test", &Reward::Currency {
             currency: CurrencyKind::Candy, amount: 11.0,

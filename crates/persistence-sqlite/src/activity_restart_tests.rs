@@ -104,6 +104,7 @@ fn fan_multipliers_share_shop_pass_and_mail_settlement_with_owned_bonuses() {
         ]
         .into_iter()
         .collect(),
+        ..Default::default()
     })
     .unwrap();
     for (area, id) in [(1, 2), (2, 202)] {
