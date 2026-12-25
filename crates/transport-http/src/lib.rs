@@ -323,6 +323,8 @@ fn routes(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/memorial/notice/{locale}", get(memorial_notice))
         .route("/memorial/v1/session", get(current_session))
+        .route("/memorial/v1/calendar", get(gameplay::calendar::status))
+        .route("/memorial/v1/calendar/{action}/{id}", post(gameplay::calendar::change))
         .route("/memorial/v1/balances", get(panel_balances))
         .route("/memorial/v1/events/teacher-ad", get(teacher_ad_event))
         .route("/memorial/v1/events/skill-reset-ad", post(skill_reset_ad_event))

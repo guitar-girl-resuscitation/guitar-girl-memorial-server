@@ -22,12 +22,14 @@ use sha2::{Digest, Sha256};
 
 use crate::AppState;
 
+pub(crate) mod calendar;
+
 const GAME_DATA_RESPONSE_KEY: &str = "ret";
 
 // Generation 11 invalidates rows cached before Patch preserved fractional
 // Skill/Unit increments. A constructor-only fix cannot repair serialized rows
 // that bypass the constructor on a same-day application upgrade.
-const MASTER_OVERLAY_GENERATION: i64 = 11;
+const MASTER_OVERLAY_GENERATION: i64 = 12;
 
 fn master_update_time(clock: DeviceClock, slot_revision: i64) -> i64 {
     let local_midnight_utc = clock.local_epoch_day().saturating_mul(86_400)
@@ -243,6 +245,7 @@ pub async fn execute(
                 ),
                 local_month,
             };
+            let calendar = calendar::read(state, usn).await?;
             let mut tables = Vec::with_capacity(state.master.game_data.len());
             for (field_name, rows) in &state.master.game_data {
                 let result_type = schema
@@ -257,6 +260,11 @@ pub async fn execute(
                 let values = rows
                     .iter()
                     .map(|row| {
+                        let projected;
+                        let row = if field_name == "Event_list" {
+                            projected = calendar::overlay(row, &calendar, clock.local_epoch_day());
+                            &projected
+                        } else { row };
                         game_data_row_value(state, field_name, result_type, row, pass_overlay)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1656,76 +1664,21 @@ pub async fn execute(
                 [("Step".into(), Value::I16(step as i16))],
             )?)
         }
-        "getEventRewardList" => {
-            let group = request.integer("Event_idx").unwrap_or(0);
-            let usn = session.identity.usn;
-            let claimed = state
-                .database
-                .execute(move |database| database.claimed_event_rewards(usn))
-                .await?;
-            let rows = state
-                .master
-                .daily_rewards
-                .iter()
-                .filter(|row| row.group == group)
-                .map(|row| event_reward_wire_value(row, claimed.contains(&row.id)))
-                .collect::<Result<_, _>>()?;
-            let value = sparse_struct_value(
-                schema,
-                "main_model",
-                "GetEventRewardListRetDataInfo",
-                [
-                    (
-                        "Reward_list".into(),
-                        Value::List {
-                            element_type: STRUCT,
-                            values: rows,
-                        },
-                    ),
-                    ("Group_idx".into(), Value::I32(group as i32)),
-                ],
-            )?;
-            Some(Value::Map {
-                key_type: I32,
-                value_type: STRUCT,
-                entries: vec![(Value::I32(group as i32), value)],
-            })
-        }
+        "getEventRewardList" => Some(calendar::list(state, session.identity.usn, clock,
+            request.integer("Event_idx").unwrap_or(0)).await?),
         "setEventReward" => {
-            let row_id = request.integer("Event_idx").unwrap_or(0);
-            let row = state
-                .master
-                .daily_rewards
-                .iter()
-                .find(|row| row.id == row_id)
-                .ok_or_else(|| GameplayError::Invalid(format!("unknown event reward {row_id}")))?;
-            let reward = RewardGrant {
-                reward_type: row.reward_type,
-                reward_id: row.reward_id,
-                amount: row.quantity,
-            };
             let mutation = mutation(session, rpc, sequence, clock, raw_request)?;
-            let outcome = state
-                .database
-                .execute(move |database| database.claim_event_reward(&mutation, row_id, reward))
-                .await?;
-            let rewards = if row.reward_type == 13 {
-                outcome
-                    .0
-                    .iter()
-                    .map(user_reward_wire_value)
-                    .collect::<Result<_, _>>()?
-            } else {
-                Vec::new()
-            };
+            let receipt = calendar::claim(state, clock, mutation, request.integer("Event_idx").unwrap_or(0)).await?;
+            let row = receipt.reward;
+            let rewards = receipt.bundle.iter().map(user_reward_wire_value).collect::<Result<_, _>>()?;
             let mut fields = vec![
-                ("U_cp".into(), Value::I64(amount_i64(outcome.1))),
-                ("U_candy".into(), Value::Double(outcome.2)),
-                ("U_like".into(), Value::Double(outcome.3)),
-                ("U_fans".into(), Value::I64(amount_i64(outcome.4))),
+                ("U_cp".into(), Value::I64(receipt.chocolate)),
+                ("U_candy".into(), Value::Double(receipt.candy)),
+                ("U_like".into(), Value::Double(receipt.likes)),
+                ("U_fans".into(), Value::I64(receipt.fans)),
                 ("Reward_type".into(), Value::I16(row.reward_type)),
                 ("Reward_id".into(), Value::I32(row.reward_id)),
-                ("Reward_value".into(), Value::I32(row.quantity as i32)),
+                ("Reward_value".into(), Value::I32(row.amount as i32)),
                 ("Status".into(), text("Y")),
             ];
             if row.reward_type == 13 {
@@ -3041,23 +2994,23 @@ fn sam_seck_reward_wire_value(
 
 fn event_reward_wire_value(
     row: &ggfm_master_data::DailyRewardRow,
-    claimed: bool,
+    name: &str, kind: &str, date: i32,
 ) -> Result<Value, ProtocolEnvelopeError> {
     sparse_struct_value(
         ProtocolSchema::embedded(),
         "main_model",
         "GetEventRewardListData",
         [
-            ("Idx".into(), Value::I64(row.id)),
-            ("Event_name".into(), text("Guitar Girl Memorial")),
-            ("Event_type".into(), text("DailyReward")),
+            ("Idx".into(), Value::I64(row.group)),
+            ("Event_name".into(), text(name)),
+            ("Event_type".into(), text(kind)),
             ("Reward_idx".into(), Value::I64(row.id)),
             ("Reward_num".into(), Value::I32(row.day)),
             ("Reward_type".into(), Value::I32(i32::from(row.reward_type))),
             ("Reward_id".into(), Value::I32(row.reward_id)),
             ("Reward_value".into(), Value::I32(row.quantity as i32)),
-            ("Reward_flg".into(), text(if claimed { "Y" } else { "N" })),
-            ("Get_date".into(), Value::I32(row.day)),
+            ("Reward_flg".into(), text(if date != 0 { "Y" } else { "N" })),
+            ("Get_date".into(), Value::I32(date)),
             ("S_CustomIconType".into(), text(&row.custom_icon_type)),
             ("S_CustomIconSprite".into(), text(&row.custom_icon_sprite)),
         ],

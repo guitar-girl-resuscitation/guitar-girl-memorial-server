@@ -1,4 +1,7 @@
 mod actor;
+pub mod calendar;
+#[cfg(test)]
+mod calendar_tests;
 mod slots;
 mod gp;
 mod guide;
@@ -1416,34 +1419,6 @@ impl Database {
             }
             let step=tx.query_row("SELECT COALESCE(MAX(data_id),0) FROM event_points WHERE usn=?1 AND event_type='samseck' AND points>0",[usn],|row|row.get(0))?;
             Ok(step)
-        })
-    }
-
-    pub fn claimed_event_rewards(&self, usn: Usn) -> Result<Vec<i64>, StoreError> {
-        let mut statement=self.connection.prepare("SELECT data_id FROM event_points WHERE usn=?1 AND event_type='daily_reward' AND points>0 ORDER BY data_id")?;
-        Ok(statement
-            .query_map([usn], |row| row.get(0))?
-            .collect::<Result<_, _>>()?)
-    }
-
-    pub fn claim_event_reward(
-        &mut self,
-        mutation: &RpcMutation,
-        reward_row_id: i64,
-        reward: RewardGrant,
-    ) -> Result<(Vec<RewardGrant>, f64, f64, f64, f64), StoreError> {
-        self.commit_reward_mutation(mutation,|tx, rules|{
-            let usn=mutation.identity.usn;
-            let inserted=tx.execute("INSERT OR IGNORE INTO event_points(usn,event_type,data_id,points,step,version) VALUES(?1,'daily_reward',?2,1,1,1)",params![usn,reward_row_id])?;
-            if inserted==0{return Err(DomainError::AlreadyClaimed.into());}
-            let mut applied=Vec::new();
-            if apply_reward_grant(tx, rules,usn,&reward,mutation.committed_at,"daily-reward")?{applied.push(reward);}
-            let choco=tx.query_row("SELECT amount FROM currencies WHERE usn=?1 AND kind='chocolate'",[usn],|row|row.get(0))?;
-            let candy=tx.query_row("SELECT amount FROM currencies WHERE usn=?1 AND kind='candy'",[usn],|row|row.get(0))?;
-            let likes=gp::read(tx,usn,CurrencyKind::Ch1Like)?.legacy_wire_double();
-            let fans=tx.query_row("SELECT amount FROM currencies WHERE usn=?1 AND kind='fans'",[usn],|row|row.get(0))?;
-            let result=(applied,choco,candy,likes,fans);
-            Ok((result.clone(),Some((Vec::new(),choco,candy,likes,fans))))
         })
     }
 
