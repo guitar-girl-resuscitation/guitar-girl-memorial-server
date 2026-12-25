@@ -80,6 +80,7 @@ pub struct RpcMutation {
 
 pub struct Database {
     connection: Connection,
+    production: Option<std::sync::Arc<ggfm_domain::Production>>,
     reward_rules: std::sync::Arc<ggfm_domain::RewardRules>,
     achievement_ids: std::sync::Arc<[i64]>,
 }
@@ -139,7 +140,15 @@ impl Database {
         if version == 0 || version == 4 { gp::migrate_v4(&mut connection)?; }
         if version < 6 { slots::migrate_v5(&mut connection)?; }
         guide::init(&connection)?;
-        Ok(Self { connection, reward_rules: std::sync::Arc::default(), achievement_ids: std::sync::Arc::default() })
+        // Only a running client can still be autosaving yesterday's counters.
+        // Never export this per-session offset with a save.
+        connection.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS mission_offsets(
+                usn INTEGER, mission_id INTEGER, baseline REAL NOT NULL,
+                PRIMARY KEY(usn,mission_id)
+             ) WITHOUT ROWID"
+        )?;
+        Ok(Self { connection, production: None, reward_rules: std::sync::Arc::default(), achievement_ids: std::sync::Arc::default() })
     }
 
     /// Reconcile the active master catalog with every existing slot before login.
@@ -178,9 +187,9 @@ impl Database {
     fn commit_reward_mutation<T, F>(&mut self, mutation: &RpcMutation, command: F) -> Result<T, StoreError>
     where
         T: Serialize + DeserializeOwned,
-        F: FnOnce(&rusqlite::Transaction<'_>, &ggfm_domain::RewardRules) -> Result<(T, Option<T>), StoreError>,
+        F: FnOnce(&rusqlite::Transaction<'_>, &RewardContext) -> Result<(T, Option<T>), StoreError>,
     {
-        let rules = self.reward_rules.clone();
+        let rules = RewardContext { rules: self.reward_rules.clone(), production: self.production.clone() };
         self.commit_rpc_mutation_with_replay(mutation, |tx| command(tx, &rules))
     }
 
@@ -313,7 +322,7 @@ impl Database {
         }
         for mission_id in 1..=6 {
             tx.execute(
-                "INSERT INTO daily_missions(usn,mission_id,quantity,updated_at) VALUES(?1,?2,1,?3)",
+                "INSERT INTO daily_missions(usn,mission_id,quantity,updated_at) VALUES(?1,?2,CASE WHEN ?2=1 THEN 1 ELSE 0 END,?3)",
                 params![usn, mission_id, now],
             )?;
         }
@@ -570,6 +579,8 @@ impl Database {
              WHERE usn=?1 AND purchase_kind='shop' AND target_id=50008 AND status='complete'
              ORDER BY created_at LIMIT 1", [usn],
         )?;
+        refresh_daily_missions(&tx, usn, local_day, clock.unix_seconds)?;
+        tx.execute("DELETE FROM mission_offsets WHERE usn=?1", [usn])?;
         let season = local_day.rem_euclid(13) + 1;
         tx.execute(
             concat!(
@@ -746,6 +757,13 @@ impl Database {
         )?)
     }
 
+    pub fn player_snapshot_at(&mut self, usn: Usn, clock: DeviceClock) -> Result<PlayerSnapshot, StoreError> {
+        let tx = self.connection.transaction()?;
+        refresh_daily_missions(&tx, usn, clock.local_epoch_day(), clock.unix_seconds)?;
+        tx.commit()?;
+        self.player_snapshot(usn)
+    }
+
     pub fn player_snapshot(&self, usn: Usn) -> Result<PlayerSnapshot, StoreError> {
         let (user_id, nickname, fan_level, avatar_id, title_id, last_save_time, device_uuid) =
             self.connection.query_row(
@@ -880,7 +898,7 @@ impl Database {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut ad_state_statement = self.connection.prepare(concat!(
-            "SELECT ad_id,day_count,total_count,last_view_time FROM ad_state ",
+            "SELECT ad_id,day_count,total_count,last_view_time,local_day FROM ad_state ",
             "WHERE usn=?1 ORDER BY ad_id"
         ))?;
         let ad_state = ad_state_statement
@@ -890,6 +908,7 @@ impl Database {
                     day_count: row.get(1)?,
                     total_count: row.get(2)?,
                     last_view_time: row.get(3)?,
+                    local_day: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -976,8 +995,9 @@ impl Database {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut daily_statement = self.connection.prepare(concat!(
-            "SELECT mission_id,quantity,(SELECT COUNT(*)+1 FROM daily_mission_claims c ",
-            "WHERE c.usn=daily_missions.usn AND c.mission_id=daily_missions.mission_id) ",
+            "SELECT mission_id,quantity,1+EXISTS(SELECT 1 FROM daily_mission_claims c ",
+            "WHERE c.usn=daily_missions.usn AND c.mission_id=daily_missions.mission_id ",
+            "AND c.local_day=(SELECT points FROM event_points WHERE usn=?1 AND event_type='mission_day' AND data_id=0 AND version=1)) ",
             "FROM daily_missions WHERE usn=?1 ORDER BY mission_id"
         ))?;
         let daily_missions = daily_statement
@@ -1200,16 +1220,18 @@ impl Database {
             }
             // Both popups display the credited total. Claim-all reads the final
             // profile once per song, even if several songs share a profile.
-            let granted: Vec<_> = granted.into_iter().map(|(music_id, base, profile_id)| {
+            let mut granted: Vec<_> = granted.into_iter().map(|(music_id, base, profile_id)| {
                 let bonus = profile_id.and_then(|id| profiles.get(&id)).map_or(0, |p| p.add_candy);
                 (music_id, base.saturating_add(bonus))
             }).collect();
+            let mut room = (gp::MAX_SAFE_UNITS - currency_balances(tx, usn)?.1).max(0.0) as i64;
+            for (_, amount) in &mut granted {
+                *amount = i64::from(*amount).min(room) as i32;
+                room -= i64::from(*amount);
+            }
             let total_candy: i64 = granted.iter().map(|(_, amount)| i64::from(*amount)).sum();
             if total_candy > 0 {
-                tx.execute(
-                    "UPDATE currencies SET amount=amount+?1 WHERE usn=?2 AND kind='candy'",
-                    params![total_candy as f64,usn],
-                )?;
+                gp::credit_currency(tx, usn, CurrencyKind::Candy, total_candy as f64)?;
             }
             let result = MusicEncoreRewardOutcome {
                 rewards: granted,
@@ -1360,6 +1382,8 @@ impl Database {
     ) -> Result<AdRewardOutcome, StoreError> {
         self.commit_reward_mutation(mutation, |tx, rules| {
             let usn = mutation.identity.usn;
+            // Offline play leaves cooldowns to Unity. Only replaying the same
+            // committed request suppresses a reward, regardless of elapsed time.
             tx.execute(concat!(
                 "INSERT INTO ad_state(usn,ad_id,local_day,day_count,total_count,last_view_time) VALUES(?1,?2,?3,1,1,?4) ",
                 "ON CONFLICT(usn,ad_id) DO UPDATE SET day_count=CASE WHEN local_day=excluded.local_day THEN day_count+1 ELSE 1 END,",
@@ -1372,11 +1396,15 @@ impl Database {
             let mut applied=Vec::new();
             for reward in rewards { if apply_reward_grant(tx, rules,usn,&reward,mutation.committed_at,"ad")? { applied.push(reward); } }
             let profile = if let Some(profile) = profile {
+                let level = tx.query_row(
+                    "SELECT level FROM affection WHERE usn=?1 AND follower_id=?2",
+                    params![usn, profile.profile_id], |row| row.get::<_, i32>(0),
+                ).optional()?.unwrap_or(1);
                 Some(update_follower_profile(
                     tx,
                     usn,
                     profile.profile_id,
-                    profile.experience,
+                    profile.experience_at(level),
                     &profile.level_thresholds,
                 )?)
             } else { None };
@@ -1442,6 +1470,11 @@ impl Database {
                 return Err(DomainError::InvalidAmount.into());
             }
             let (table, id_column) = if kind == "achievement" { ("achievement_progress", "achievement_id") } else if kind == "daily_mission" { ("daily_missions", "mission_id") } else { return Err(StoreError::UnsupportedReward(kind.clone())); };
+            if kind == "daily_mission" {
+                refresh_daily_missions(tx, usn, local_day, mutation.committed_at)?;
+                // Each daily row has one reward. Level 2 means already claimed.
+                if level != 1 { return Err(DomainError::AlreadyClaimed.into()); }
+            }
             let quantity = if kind == "achievement" && id == 10 {
                 tx.query_row("SELECT attendance_count FROM attendance_state WHERE usn=?1", [usn], |r| r.get::<_, i64>(0))? as f64
             } else { quantity };
@@ -1712,7 +1745,6 @@ impl Database {
                 return Err(DomainError::InsufficientEnergy.into());
             }
             energy.amount -= energy_cost;
-            energy.calculated_at = mutation.committed_at;
             tx.execute(
                 "UPDATE ch3_energy SET amount=?1,cap=?2,calculated_at=?3 WHERE usn=?4",
                 params![energy.amount, energy.cap, energy.calculated_at, usn],
@@ -1741,9 +1773,8 @@ impl Database {
             let mut applied = Vec::new();
             if clear {
                 for (index, reward) in rewards.iter().enumerate() {
-                    if apply_reward_grant(tx, rules, usn, reward, mutation.committed_at, "ch3-stage")? {
-                        applied.push(reward.clone());
-                    }
+                    if !apply_reward_grant(tx, rules, usn, reward, mutation.committed_at, "ch3-stage")? { continue; }
+                    applied.push(reward.clone());
                     tx.execute(
                         concat!(
                             "INSERT OR IGNORE INTO ch3_drops(usn,transaction_id,roll,reward_index,reward_kind,reward_id,amount) ",
@@ -1849,15 +1880,14 @@ impl Database {
             energy.amount -= cost;
             tx.execute(
                 "UPDATE ch3_energy SET amount=?1,cap=?2,calculated_at=?3 WHERE usn=?4",
-                params![energy.amount, energy.cap, mutation.committed_at, usn],
+                params![energy.amount, energy.cap, energy.calculated_at, usn],
             )?;
             let mut applied_rolls = Vec::new();
             for (roll, rewards) in &reward_rolls {
                 let mut applied = Vec::new();
                 for (reward_index, reward) in rewards.iter().enumerate() {
-                    if apply_reward_grant(tx, rules, usn, reward, mutation.committed_at, "ch3-stream")? {
-                        applied.push(reward.clone());
-                    }
+                    if !apply_reward_grant(tx, rules, usn, reward, mutation.committed_at, "ch3-stream")? { continue; }
+                    applied.push(reward.clone());
                     tx.execute(
                         concat!(
                             "INSERT OR IGNORE INTO ch3_drops(usn,transaction_id,roll,reward_index,reward_kind,reward_id,amount) ",
@@ -2076,7 +2106,7 @@ impl Database {
                 if let Some(value) = core.fans.filter(|value| *value >= 0) {
                     tx.execute(
                         "UPDATE currencies SET amount=MAX(amount,?1) WHERE usn=?2 AND kind='fans'",
-                        params![value as f64, mutation.identity.usn],
+                        params![(value as f64).min(gp::MAX_SAFE_UNITS), mutation.identity.usn],
                     )?;
                 }
                 tx.execute(
@@ -2114,7 +2144,7 @@ impl Database {
                         mutation.identity.usn,
                         area.area,
                         area.fan_level,
-                        area.fans.filter(|value| *value >= 0).map(|value| value as f64),
+                        area.fans.filter(|value| *value >= 0).map(|value| (value as f64).min(gp::MAX_SAFE_UNITS)),
                         // CH1 candy is transaction-owned. A client area snapshot
                         // is not a reward or purchase and must not overwrite it.
                         area.candy.filter(|value| area.area != 1 && value.is_finite() && *value >= 0.0),
@@ -2152,7 +2182,7 @@ impl Database {
                 if let Some(value) = area.fans.filter(|value| *value >= 0) {
                     tx.execute(
                         "UPDATE currencies SET amount=MAX(amount,?1) WHERE usn=?2 AND kind='fans'",
-                        params![value as f64, mutation.identity.usn],
+                        params![(value as f64).min(gp::MAX_SAFE_UNITS), mutation.identity.usn],
                     )?;
                 }
                 if area.area == 1
@@ -2301,17 +2331,21 @@ impl Database {
                     )?;
                 }
             }
+            if let Some(day) = patch.mission_local_day.filter(|_| !patch.daily_missions.is_empty()) {
+                refresh_daily_missions(tx, mutation.identity.usn, day, mutation.committed_at)?;
+            }
             for mission in &patch.daily_missions {
                 if mission.id <= 0 || !mission.quantity.is_finite() || mission.quantity < 0.0 {
                     continue;
                 }
+                let quantity = daily_save_quantity(tx, mutation.identity.usn, mission.id, mission.quantity)?;
                 tx.execute(
                     concat!(
                         "INSERT INTO daily_missions(usn,mission_id,quantity,updated_at) VALUES(?1,?2,?3,?4) ",
                         "ON CONFLICT(usn,mission_id) DO UPDATE SET ",
                         "quantity=MAX(daily_missions.quantity,excluded.quantity),updated_at=?4"
                     ),
-                    params![mutation.identity.usn, mission.id, mission.quantity, mutation.committed_at],
+                    params![mutation.identity.usn, mission.id, quantity, mutation.committed_at],
                 )?;
             }
             for skill in &patch.skill_activations {
@@ -2959,6 +2993,9 @@ impl Database {
         };
         self.commit_rpc_mutation(mutation, |tx| {
             let usn = mutation.identity.usn;
+            let (chocolate, candy) = currency_balances(tx, usn)?;
+            let target = if receive == CurrencyKind::Candy { candy } else { chocolate };
+            if target > gp::MAX_SAFE_UNITS - 1.0 { return Err(DomainError::AmountTooLarge.into()); }
             deduct_currency(tx, usn, spend, 50.0)?;
             gp::credit_currency(tx, usn, receive, 1.0)?;
             currency_balances(tx, usn)
@@ -3530,16 +3567,26 @@ fn stored_reward_grant(
     })
 }
 
+struct RewardContext {
+    rules: std::sync::Arc<ggfm_domain::RewardRules>,
+    production: Option<std::sync::Arc<ggfm_domain::Production>>,
+}
+
+impl std::ops::Deref for RewardContext {
+    type Target = ggfm_domain::RewardRules;
+    fn deref(&self) -> &Self::Target { &self.rules }
+}
+
 fn apply_stored_reward(
     tx: &rusqlite::Transaction<'_>,
-    rules: &ggfm_domain::RewardRules,
+    rules: &RewardContext,
     usn: Usn,
     row: &StoredRewardRow,
     now: i64,
     source: &str,
 ) -> Result<(), StoreError> {
     if let Some(currency) = currency_from_key(&row.kind) {
-        if currency == CurrencyKind::Fans {
+        if currency == CurrencyKind::Fans || currency.is_gp() {
             let grant = stored_reward_grant(&row.kind, row.reward_id, row.amount, row.area)?;
             apply_reward_grant(tx, rules, usn, &grant, now, source)?;
             return Ok(());
@@ -3558,14 +3605,7 @@ fn apply_stored_reward(
         .ok_or_else(|| StoreError::UnsupportedReward(row.kind.clone()))?;
     match content {
         ggfm_domain::ContentKind::Gift => {
-            let amount = row.amount.unwrap_or(1.0).round().max(0.0) as i64;
-            tx.execute(
-                concat!(
-                    "INSERT INTO gifts(usn,gift_id,quantity) VALUES(?1,?2,?3) ",
-                    "ON CONFLICT(usn,gift_id) DO UPDATE SET quantity=quantity+excluded.quantity"
-                ),
-                params![usn, content_id, amount],
-            )?;
+            credit_gift(tx, usn, content_id, row.amount.unwrap_or(1.0))?;
         }
         _ => {
             tx.execute(
@@ -3584,6 +3624,58 @@ fn apply_stored_reward(
     Ok(())
 }
 
+// saveUserDailyMission has no date. During a live rollover an unchanged
+// counter is an echo, a larger one contributes only its increment. A lower
+// value means the client reset that counter. Login loads fresh rows instead.
+fn daily_save_quantity(
+    tx: &rusqlite::Transaction<'_>, usn: Usn, id: i64, raw: f64,
+) -> Result<f64, StoreError> {
+    let baseline: Option<f64> = tx.query_row(
+        "SELECT baseline FROM mission_offsets WHERE usn=?1 AND mission_id=?2",
+        params![usn,id], |row| row.get(0),
+    ).optional()?;
+    let Some(previous) = baseline else { return Ok(raw) };
+    if raw >= previous { return Ok(raw - previous); }
+    tx.execute("DELETE FROM mission_offsets WHERE usn=?1 AND mission_id=?2", params![usn,id])?;
+    Ok(raw)
+}
+
+fn refresh_daily_missions(
+    tx: &rusqlite::Transaction<'_>, usn: Usn, day: i64, now: i64,
+) -> Result<(), StoreError> {
+    let previous = tx.query_row(
+        "SELECT points FROM event_points WHERE usn=?1 AND event_type='mission_day' AND data_id=0 AND version=1",
+        [usn], |r| r.get::<_,i64>(0),
+    ).optional()?;
+    if previous == Some(day) { return Ok(()); }
+    // Older saves have timestamps but no day marker. Keep progress from today.
+    let offset: i64 = tx.query_row(
+        "SELECT utc_offset_minutes FROM login_sessions WHERE usn=?1 ORDER BY nonce DESC LIMIT 1",
+        [usn], |r| r.get(0),
+    ).optional()?.unwrap_or(0);
+    let start = day * 86400 - offset * 60;
+    if previous.is_some() {
+        tx.execute(
+            "INSERT INTO mission_offsets(usn,mission_id,baseline)
+             SELECT usn,mission_id,quantity FROM daily_missions
+             WHERE usn=?1 AND mission_id<>1 AND quantity>0
+             ON CONFLICT(usn,mission_id) DO UPDATE SET baseline=baseline+excluded.baseline",
+            [usn],
+        )?;
+    }
+    tx.execute(
+        "UPDATE daily_missions SET quantity=CASE WHEN mission_id=1 THEN 1 ELSE 0 END,updated_at=?2
+         WHERE usn=?1 AND (?3 OR updated_at<?4 OR updated_at>=?5)",
+        params![usn,now,previous.is_some(),start,start+86400],
+    )?;
+    tx.execute(
+        "INSERT INTO event_points(usn,event_type,data_id,points) VALUES(?1,'mission_day',0,?2)
+         ON CONFLICT(usn,event_type,data_id,version) DO UPDATE SET points=excluded.points",
+        params![usn,day],
+    )?;
+    Ok(())
+}
+
 fn restore_ch3_energy(
     tx: &rusqlite::Transaction<'_>,
     usn: Usn,
@@ -3595,16 +3687,22 @@ fn restore_ch3_energy(
         [usn],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let restored = now.saturating_sub(calculated_at).max(0).min(i64::from(i32::MAX)) as i32;
-    let amount = stored.saturating_add(restored).min(cap);
+    let interval = ggfm_policy_memorial::MemorialPolicy::embedded().ch3_energy_restore_seconds;
+    let elapsed = now.saturating_sub(calculated_at).max(0);
+    let restored = (elapsed / interval).min(i64::from(i32::MAX)) as i32;
+    // I_MaxAp limits passive recovery only. Paid and earned AP may exceed it.
+    let amount = stored.saturating_add(restored).min(cap.max(stored));
+    // Retain the partial minute through reads, spending and rewards. At the
+    // cap there is no banked time. A clock rollback starts a fresh interval.
+    let tick = if amount >= cap { now } else { now.saturating_sub(elapsed % interval) };
     tx.execute(
         "UPDATE ch3_energy SET amount=?1,cap=?2,calculated_at=?3 WHERE usn=?4",
-        params![amount, cap, now, usn],
+        params![amount, cap, tick, usn],
     )?;
     Ok(Ch3EnergySnapshot {
         amount,
         cap,
-        calculated_at: now,
+        calculated_at: tick,
     })
 }
 
@@ -3836,17 +3934,36 @@ fn grant_fan_reward(
     }
     let amount = f64::from(ggfm_domain::fan_reward_count(bonuses, multiplier)?);
     if area == 1 {
-        tx.execute("UPDATE currencies SET amount=amount+?1 WHERE usn=?2 AND kind='fans'", params![amount, usn])?;
+        gp::credit_currency(tx, usn, CurrencyKind::Fans, amount)?;
     }
     // CH2 viewers are not CH1 fans. Keep the explicit Area_data channel too.
-    let changed = tx.execute("UPDATE area_state SET fans=fans+?1 WHERE usn=?2 AND area=?3", params![amount, usn, area])?;
+    let changed = tx.execute("UPDATE area_state SET fans=MIN(fans+?1,MAX(fans,?4)) WHERE usn=?2 AND area=?3",
+        params![amount, usn, area, gp::MAX_SAFE_UNITS])?;
     if changed != 1 { return Err(StoreError::UnsupportedReward(format!("fan area:{area}"))); }
     Ok(true)
 }
 
+// UserFollowerGiftItem.I_Value is signed Int32. Reject an unrepresentable
+// grant atomically so the claim and the receipt cannot differ.
+fn credit_gift(tx: &rusqlite::Transaction<'_>, usn: Usn, id: i64, amount: f64) -> Result<i64, StoreError> {
+    if !amount.is_finite() || amount < 0.0 { return Err(DomainError::InvalidAmount.into()); }
+    let delta = amount.round() as i64;
+    if delta == 0 { return Ok(0); }
+    let limit = i64::from(ggfm_policy_memorial::MemorialPolicy::embedded().follower_gift_limit);
+    if delta > limit || tx.execute(
+        "INSERT INTO gifts(usn,gift_id,quantity) VALUES(?1,?2,?3)
+         ON CONFLICT(usn,gift_id) DO UPDATE SET quantity=quantity+excluded.quantity
+         WHERE quantity<=?4",
+        params![usn,id,delta,limit-delta],
+    )? == 0 {
+        return Err(DomainError::AmountTooLarge.into());
+    }
+    Ok(delta)
+}
+
 fn apply_reward_grant(
     tx: &rusqlite::Transaction<'_>,
-    rules: &ggfm_domain::RewardRules,
+    rules: &RewardContext,
     usn: Usn,
     reward: &RewardGrant,
     now: i64,
@@ -3866,19 +3983,29 @@ fn apply_reward_grant(
             5 | 10 => CurrencyKind::Ch2Note,
             6 | 7 => CurrencyKind::Ch2Like,
             11 => {
-                let amount = reward.amount.round().max(0.0) as i64;
+                let cap = ggfm_policy_memorial::memorial_ch3_energy_cap() as i32;
+                let energy = restore_ch3_energy(tx, usn, now, cap)?;
+                let delta = i32::try_from(reward.amount.round() as i64).map_err(|_| DomainError::AmountTooLarge)?;
+                let amount = energy.amount.checked_add(delta).ok_or(DomainError::AmountTooLarge)?;
                 tx.execute(
-                    concat!(
-                        "INSERT INTO ch3_energy(usn,amount,cap,calculated_at) VALUES(?1,?2,?2,?3) ",
-                        "ON CONFLICT(usn) DO UPDATE SET amount=MIN(ch3_energy.cap,ch3_energy.amount+excluded.amount),calculated_at=?3"
-                    ),
-                    params![usn, amount, now],
+                    "UPDATE ch3_energy SET amount=?2,calculated_at=?3 WHERE usn=?1",
+                    params![usn, amount, if amount >= cap { now } else { energy.calculated_at }],
                 )?;
                 return Ok(true);
             }
             other => return Err(StoreError::UnsupportedReward(format!("consume:{other}"))),
         };
-        gp::credit_currency(tx, usn, currency, reward.amount)?;
+        if matches!(reward.reward_id, 4 | 7 | 10) {
+            // Old clients supply no production. Leave their live GP balance
+            // to userSave instead of silently treating a multiplier as money.
+            if let Some(basis) = &rules.production {
+                let credit = basis.credit(reward.reward_id, reward.amount)?;
+                let updated = gp::read(tx, usn, currency)?.checked_add(&credit)?;
+                gp::set(tx, usn, currency, &updated)?;
+            }
+        } else {
+            gp::credit_currency(tx, usn, currency, reward.amount)?;
+        }
         return Ok(true);
     }
     if reward.reward_type == 6 && reward.reward_id == 2 {
@@ -3919,15 +4046,7 @@ fn apply_reward_grant(
             return Ok(changed != 0);
         }
         11 => {
-            let amount = reward.amount.round().max(0.0) as i64;
-            tx.execute(
-                concat!(
-                    "INSERT INTO gifts(usn,gift_id,quantity) VALUES(?1,?2,?3) ",
-                    "ON CONFLICT(usn,gift_id) DO UPDATE SET quantity=quantity+excluded.quantity"
-                ),
-                params![usn, reward.reward_id, amount],
-            )?;
-            return Ok(true);
+            return Ok(credit_gift(tx, usn, reward.reward_id.into(), reward.amount)? > 0);
         }
         other => return Err(StoreError::UnsupportedReward(format!("type:{other}"))),
     };

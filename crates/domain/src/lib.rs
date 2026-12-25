@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 mod consume_reward;
 mod gp_amount;
 pub use gp_amount::{GpAmount, MAX_GP_DIGITS};
-pub use consume_reward::{ConsumeReward, QuantityUnit, RewardRules, fan_reward_count};
+pub use consume_reward::{ConsumeReward, Production, QuantityUnit, RewardRules, fan_reward_count};
 
 pub type Usn = i64;
 
@@ -349,6 +349,8 @@ pub struct FollowerQuestOutcome {
     pub rewards: Vec<RewardGrant>,
 }
 
+
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdRewardOutcome {
     pub ad_id: i64,
@@ -478,8 +480,21 @@ pub struct AdLevelProgression {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdProfileGrant {
     pub profile_id: i64,
-    pub experience: i64,
+    pub min_exp: i64,
+    pub max_exp: i64,
     pub level_thresholds: Vec<(i32, i64, i32)>,
+}
+
+impl AdProfileGrant {
+    /// The 8.0 gift popup uses the current level's width, not cumulative XP
+    /// or the amount still missing. FollowerProfileADPercent defaults to 0.1f.
+    pub fn experience_at(&self, level: i32) -> i64 {
+        let width = self.level_thresholds.windows(2)
+            .find(|rows| rows[0].0 == level)
+            .map_or(0, |rows| rows[1].1.saturating_sub(rows[0].1));
+        let xp = (width as f64 * f64::from(0.1_f32)) as i64;
+        xp.max(self.min_exp).min(self.max_exp)
+    }
 }
 
 /// Authoritative request to claim one achievement or daily-mission tier.
@@ -523,6 +538,8 @@ pub struct ContentPurchaseCommand {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdStateSnapshot {
     pub ad_id: i64,
+    #[serde(default)]
+    pub local_day: i64,
     pub day_count: i32,
     pub total_count: i32,
     pub last_view_time: i64,
@@ -662,6 +679,7 @@ pub struct UserSavePatch {
     pub music_states: Vec<MusicStateSavePatch>,
     pub achievements: Vec<ProgressSavePatch>,
     pub daily_missions: Vec<ProgressSavePatch>,
+    pub mission_local_day: Option<i64>,
     pub skill_activations: Vec<SkillActivationSavePatch>,
     pub messengers: Vec<MessengerSavePatch>,
     pub pass_progress: Vec<PassProgressSavePatch>,

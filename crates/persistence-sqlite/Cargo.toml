@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ggfm-domain = { path = "../domain" }
+ggfm-policy-memorial = { path = "../policy-memorial" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

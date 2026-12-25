@@ -255,6 +255,8 @@ pub struct DailyMissionRow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdRow {
     pub id: i64,
+    pub extra_value: String,
+
     pub reward_type: String,
     pub reward_group: i64,
     pub active: bool,
@@ -930,12 +932,15 @@ impl MasterData {
 
     pub fn ads(&self) -> Result<Vec<AdRow>, MasterDataError> {
         let mut statement = self.connection.prepare(
-            "SELECT i_Id,s_RewardType,i_RewardGroup,b_IsActive FROM ADList ORDER BY i_Id",
+            "SELECT i_Id,s_RewardType,i_RewardGroup,b_IsActive,
+             COALESCE(s_ExtraValue,'')
+             FROM ADList ORDER BY i_Id",
         )?;
         Ok(statement
             .query_map([], |row| {
                 Ok(AdRow {
                     id: row.get(0)?,
+                    extra_value: row.get(4)?,
                     reward_type: row.get(1)?,
                     reward_group: row.get(2)?,
                     active: row.get::<_, i64>(3)? != 0,

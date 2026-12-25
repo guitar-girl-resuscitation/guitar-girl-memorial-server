@@ -26,10 +26,8 @@ pub(crate) mod calendar;
 
 const GAME_DATA_RESPONSE_KEY: &str = "ret";
 
-// Generation 11 invalidates rows cached before Patch preserved fractional
-// Skill/Unit increments. A constructor-only fix cannot repair serialized rows
-// that bypass the constructor on a same-day application upgrade.
-const MASTER_OVERLAY_GENERATION: i64 = 12;
+// Refresh cached Shop prices on same-day upgrades to the cheaper CH3 refill.
+const MASTER_OVERLAY_GENERATION: i64 = 14;
 
 fn master_update_time(clock: DeviceClock, slot_revision: i64) -> i64 {
     let local_midnight_utc = clock.local_epoch_day().saturating_mul(86_400)
@@ -732,7 +730,7 @@ pub async fn execute(
             let usn = session.identity.usn;
             let mut snapshot = state
                 .database
-                .execute(move |database| database.player_snapshot(usn))
+                .execute(move |database| database.player_snapshot_at(usn, clock))
                 .await?;
             // The embedded endpoint belongs to this device. Echo its audited
             // login marker even for older saves with the former placeholder;
@@ -747,7 +745,7 @@ pub async fn execute(
             let usn = session.identity.usn;
             let mut snapshot = state
                 .database
-                .execute(move |database| database.player_snapshot(usn))
+                .execute(move |database| database.player_snapshot_at(usn, clock))
                 .await?;
             let include_area = request.string("Type") != Some("buff");
             if include_area {
@@ -1180,10 +1178,7 @@ pub async fn execute(
         }
         "paidEventPoint" => {
             let season = request.integer("I_SubscribeID").unwrap_or(0);
-            let version = request
-                .integer("I_Version")
-                .unwrap_or(0)
-                .clamp(0, i64::from(i32::MAX)) as i32;
+            let version = pass_version(request.integer("I_Version"));
             let fill_type = request.integer("Type").unwrap_or(0);
             let pass = state
                 .master
@@ -1233,7 +1228,7 @@ pub async fn execute(
             let season = request.integer("Group").unwrap_or(0);
             let step = request.integer("Step").unwrap_or(-1) as i32;
             let lane = request.integer("Type").unwrap_or(-1) as i16;
-            let version = request.integer("I_Version").unwrap_or(1).max(1) as i32;
+            let version = pass_version(request.integer("I_Version"));
             if !(0..=1).contains(&lane) {
                 return Err(GameplayError::Invalid(format!("invalid pass lane {lane}")));
             }
@@ -1553,17 +1548,22 @@ pub async fn execute(
                 .iter()
                 .find(|row| row.id == ad_id && row.active)
                 .ok_or_else(|| GameplayError::Invalid(format!("unknown ad reward {ad_id}")))?;
+
             let mut rewards = reward_group(state, ad.reward_group, 1.0);
             let profile = if ad.reward_type.eq_ignore_ascii_case("PROFILE_EXP") {
-                let profile_id = request
-                    .string("Param1")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(1);
-                Some(AdProfileGrant {
-                    profile_id,
-                    experience: 100,
-                    level_thresholds: follower_profile_thresholds(state, profile_id),
-                })
+                let profile_id = ["Param1", "Param2", "Param3"].into_iter()
+                    .filter_map(|key| request.string(key)?.parse::<i64>().ok())
+                    .find(|id| *id > 0)
+                    .ok_or_else(|| GameplayError::Invalid("missing ad profile".into()))?;
+                let level_thresholds = follower_profile_thresholds(state, profile_id);
+                if level_thresholds.is_empty() {
+                    return Err(GameplayError::Invalid("unknown ad profile".into()));
+                }
+                let (min_exp, max_exp) = ad.extra_value.split_once(',')
+                    .and_then(|(a,b)| Some((a.trim().parse::<i64>().ok()?, b.trim().parse::<i64>().ok()?)))
+                    .filter(|(min,max)| *min >= 0 && min <= max)
+                    .unwrap_or((100,300));
+                Some(AdProfileGrant { profile_id, min_exp, max_exp, level_thresholds })
             } else {
                 None
             };
@@ -1578,6 +1578,7 @@ pub async fn execute(
                         &mutation,
                         ad_id,
                         clock.local_epoch_day(),
+
                         rewards,
                         profile,
                     )
@@ -1840,7 +1841,8 @@ pub async fn execute(
             )?)
         }
         "userSave" => {
-            let patch = parse_user_save(state, request);
+            let mut patch = parse_user_save(state, request);
+            patch.mission_local_day = Some(clock.local_epoch_day());
             let core_fans = patch.core.as_ref().and_then(|core| core.fans);
             let core_like = patch.core.as_ref().and_then(|core| core.ch1_like);
             let area_likes = patch.areas.iter()
@@ -2026,11 +2028,9 @@ pub async fn execute(
                     )
                 })
                 .await?;
-            let music_level = snapshot
-                .content_levels
-                .iter()
+            let (music_level, bonus_level) = snapshot.content_levels.iter()
                 .find(|row| row.kind == ContentKind::Music && row.content_id == scoring.music_id)
-                .map_or(1, |row| row.level);
+                .map_or((1, 0), |row| (row.level, row.reward_level));
             Some(response_sparse_struct(
                 spec,
                 schema,
@@ -2055,7 +2055,8 @@ pub async fn execute(
                     ),
                     (
                         "User_music".into(),
-                        ch3_music_wire_value(scoring.music_id, music_level)?,
+                        sparse_struct_value(schema, "user_model", "UserMusic",
+                            music_fields(&snapshot, scoring.music_id, music_level, bonus_level))?,
                     ),
                     (
                         "Reward_data".into(),
@@ -2788,7 +2789,7 @@ fn follower_gift_wire_value(gift_id: i64, remaining: i64) -> Result<Value, Proto
         "UserFollowerGiftItem",
         [
             ("I_id".into(), Value::I32(gift_id as i32)),
-            ("I_Value".into(), Value::I32(remaining as i32)),
+            ("I_Value".into(), Value::I32(to_i32(remaining))),
         ],
     )
 }
@@ -3269,10 +3270,10 @@ fn ch3_energy_wire_value(
                 "I_FullApTime".into(),
                 // This is a Unix deadline, not a remaining duration. The
                 // tested Rust baseline uses now+1 at full energy; retain that
-                // sentinel and derive non-full deadlines at one AP/second.
+                // sentinel. Below full, calculated_at is the last whole tick.
                 Value::I32(to_i32(energy.calculated_at.saturating_add(i64::from(
-                    energy.cap.saturating_sub(energy.amount).max(1),
-                )))),
+                    energy.cap.saturating_sub(energy.amount),
+                ).saturating_mul(MemorialPolicy::embedded().ch3_energy_restore_seconds).max(1)))),
             ),
             ("I_MaxAp".into(), Value::I32(energy.cap)),
         ],
@@ -3440,21 +3441,25 @@ fn ch3_profile_wire_value(
     )
 }
 
-fn ch3_music_wire_value(music_id: i64, level: i64) -> Result<Value, ProtocolEnvelopeError> {
-    sparse_struct_value(
-        ProtocolSchema::embedded(),
-        "user_model",
-        "UserMusic",
-        [
-            ("I_id".into(), Value::I64(music_id)),
-            ("I_Level".into(), Value::I64(level)),
-            ("I_BonusLevel".into(), Value::I64(0)),
-            ("B_EncoreBonusAppear".into(), Value::I64(0)),
-            ("L_EncoreBonusActivateTime".into(), Value::I64(0)),
-            ("I_EncoreBonusFollowerId".into(), Value::I64(0)),
-            ("I_ChThirdActiveTime".into(), Value::I64(0)),
-        ],
-    )
+// The original Rust contract permits version zero. Keep the same key for
+// save, fill and claim instead of silently moving a claim into version one.
+fn pass_version(value: Option<i64>) -> i32 {
+    value.unwrap_or_default().clamp(0, i64::from(i32::MAX)) as i32
+}
+
+// A stage result must not replace pending encore data with a fresh song row.
+fn music_fields(snapshot: &PlayerSnapshot, id: i64, level: i64, bonus: i64) -> Vec<(String, Value)> {
+    let song = snapshot.music_states.iter().find(|s| s.music_id == id);
+    vec![
+        ("I_id".into(), Value::I64(id)),
+        ("I_Level".into(), Value::I64(level)),
+        ("I_BonusLevel".into(), Value::I64(bonus)),
+        ("B_EncoreBonusAppear".into(), Value::I64(i64::from(song.is_some_and(|s| s.encore_appears)))),
+        ("L_EncoreBonusActivateTime".into(), Value::I64(song.map_or(0, |s| s.encore_ready_at))),
+        // An absent follower is the literal zero sentinel in the client.
+        ("I_EncoreBonusFollowerId".into(), Value::I64(song.and_then(|s| s.encore_follower_id).unwrap_or(0))),
+        ("I_ChThirdActiveTime".into(), Value::I64(song.map_or(0, |s| s.ch3_active_until))),
+    ]
 }
 
 fn ch3_profile_score_wire_value(score: &Ch3ProfileScore) -> Result<Value, ProtocolEnvelopeError> {
@@ -3740,43 +3745,7 @@ fn user_contents(snapshot: &PlayerSnapshot, clock: DeviceClock) -> Result<Value,
                     ("I_BonusLevel".into(), Value::I64(reward_level)),
                 ],
             ),
-            ContentKind::Music => ("UserMusic", {
-                let music_state = snapshot
-                    .music_states
-                    .iter()
-                    .find(|state| state.music_id == owned.content_id);
-                vec![
-                    ("I_id".into(), Value::I64(owned.content_id)),
-                    ("I_Level".into(), Value::I64(level)),
-                    ("I_BonusLevel".into(), Value::I64(reward_level)),
-                    (
-                        "B_EncoreBonusAppear".into(),
-                        Value::I64(i64::from(
-                            music_state.is_some_and(|state| state.encore_appears),
-                        )),
-                    ),
-                    (
-                        "L_EncoreBonusActivateTime".into(),
-                        Value::I64(music_state.map_or(0, |state| state.encore_ready_at)),
-                    ),
-                    (
-                        "I_EncoreBonusFollowerId".into(),
-                        // A missing encore follower is the literal sentinel
-                        // zero in production captures. Treating this foreign
-                        // key like the UserMusic row id makes CH2 music point
-                        // at nonexistent followers during UI initialization.
-                        Value::I64(
-                            music_state
-                                .and_then(|state| state.encore_follower_id)
-                                .unwrap_or(0),
-                        ),
-                    ),
-                    (
-                        "I_ChThirdActiveTime".into(),
-                        Value::I64(music_state.map_or(0, |state| state.ch3_active_until)),
-                    ),
-                ]
-            }),
+            ContentKind::Music => ("UserMusic", music_fields(snapshot, owned.content_id, level, reward_level)),
             ContentKind::Skill => ("UserSkill", {
                 let activation = snapshot
                     .skill_activations
@@ -3989,7 +3958,9 @@ fn response_contents(
                 "UserAdList",
                 [
                     ("I_id".into(), Value::I32(to_i32(state.ad_id))),
-                    ("I_Count".into(), Value::I32(state.day_count)),
+                    ("I_Count".into(), Value::I32(if state.local_day == clock.local_epoch_day() {
+                        state.day_count
+                    } else { 0 })),
                     ("I_TotalCount".into(), Value::I32(state.total_count)),
                     (
                         "I_LastViewTime".into(),
@@ -4198,6 +4169,21 @@ fn select_reward_wire_value(
     )
 }
 
+// The client saves some upgrades directly, without a buyContents command.
+// Ignore an impossible row rather than persisting a level with no cost data.
+fn exceeds_catalog_level(master: &ggfm_master_data::MasterCatalog, kind: ContentKind, id: i64, level: i64) -> bool {
+    let table = match kind {
+        ContentKind::Character => "Character",
+        ContentKind::Follower => "Follower",
+        ContentKind::Music => "Music",
+        _ => return false,
+    };
+    master.game_data.get(table)
+        .and_then(|rows| rows.iter().find(|row| master_i64(row, "id") == Some(id)))
+        .and_then(|row| master_i64(row, "maxlevel"))
+        .is_some_and(|max| max > 0 && level > max)
+}
+
 fn parse_user_save(state: &AppState, request: &NamedRequest) -> UserSavePatch {
     let core = list_values(request.value("User_info"))
         .first()
@@ -4272,11 +4258,16 @@ fn parse_user_save(state: &AppState, request: &NamedRequest) -> UserSavePatch {
             let Some(area) = content_area_exact(state, kind, content_id) else {
                 continue;
             };
+            let level = field_integer(fields, 2);
+            if level.is_some_and(|value| exceeds_catalog_level(&state.master, kind, content_id, value)) {
+                tracing::warn!(?kind, content_id, ?level, "userSave ignored level above master limit");
+                continue;
+            }
             content.push(ContentSavePatch {
                 kind,
                 area,
                 content_id,
-                level: field_integer(fields, 2),
+                level,
                 reward_level: field_integer(fields, 3),
             });
         }
@@ -4300,6 +4291,7 @@ fn parse_user_save(state: &AppState, request: &NamedRequest) -> UserSavePatch {
             .collect(),
         achievements: parse_progress(request.value("User_achievement"), true),
         daily_missions: parse_progress(request.value("User_daily_mission"), false),
+        mission_local_day: None, // Supplied by the request clock, never the saved payload.
         skill_activations: list_values(request.value("User_skill"))
             .iter()
             .filter_map(struct_fields)
@@ -4335,9 +4327,7 @@ fn parse_user_save(state: &AppState, request: &NamedRequest) -> UserSavePatch {
                     step: field_integer(fields, 4)
                         .unwrap_or(0)
                         .clamp(0, i64::from(i32::MAX)) as i32,
-                    version: field_integer(fields, 5)
-                        .unwrap_or(0)
-                        .clamp(0, i64::from(i32::MAX)) as i32,
+                    version: pass_version(field_integer(fields, 5)),
                 })
             })
             .collect(),
@@ -5020,6 +5010,7 @@ fn transform_master_value(
             }
             _ => source.clone(),
         },
+        ("Followergiftitem", "limit") => MasterScalar::Integer(policy.follower_gift_limit.into()),
         ("Followergiftitem", "resourcename") => policy.follower_gift_icons.get(&id)
             .map(|name| MasterScalar::Text(name.clone()))
             .unwrap_or_else(|| source.clone()),
@@ -5424,6 +5415,25 @@ mod tests {
                 .map(|p| value_integer(nested_field(p,4)).unwrap()).collect::<Vec<_>>(), bonuses);
             let after = state.database.execute(move |db| db.currency(usn, CurrencyKind::Candy)).await.unwrap();
             assert_eq!(after - before, f64::from(total));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER extracted from v8"]
+    fn save_limits_follow_the_original_catalog() {
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let master = ggfm_master_data::MasterData::open_read_only(&path).unwrap().load_catalog().unwrap();
+        for (table,kind,max) in [
+            ("Character",ContentKind::Character,20_000),
+            ("Follower",ContentKind::Follower,20_000),
+            ("Music",ContentKind::Music,50),
+        ] {
+            assert!(!master.game_data[table].is_empty());
+            for row in &master.game_data[table] {
+                let id = master_i64(row,"id").unwrap();
+                assert!(!exceeds_catalog_level(&master,kind,id,max));
+                assert!(exceeds_catalog_level(&master,kind,id,max+1));
+            }
         }
     }
 
@@ -6120,6 +6130,109 @@ mod tests {
 
         drop(state);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER extracted from v8"]
+    async fn version_zero_pass_fill_and_claim_use_the_same_progress() {
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let master = ggfm_master_data::MasterData::open_read_only(&path).unwrap().load_catalog().unwrap();
+        let database = DatabaseActor::open(":memory:".into()).unwrap();
+        let clock = DeviceClock::new(500, 0).unwrap();
+        let session = database.execute(move |db| {
+            db.ensure_default_slot(500)?;
+            db.begin_login(b"pass-zero", clock)
+        }).await.unwrap();
+        let state = AppState {
+            database, master: master.into(), session: Default::default(), capability: "test".into(),
+            capability_hash: Vec::new().into(), endpoint: "http://127.0.0.1:1".into(),
+            asset_source: None, startup_notice_emitted: Default::default(),
+        };
+        let fill = request("paidEventPoint", BTreeMap::from([
+            ("I_SubscribeID".into(),Value::I64(1)), ("Type".into(),Value::I32(0)),
+            ("I_Version".into(),Value::I32(0)),
+        ]));
+        let claim = request("setPassReward", BTreeMap::from([
+            ("Group".into(),Value::I32(1)), ("Step".into(),Value::I32(1)),
+            ("Type".into(),Value::I32(0)), ("I_Version".into(),Value::I32(0)),
+        ]));
+        for (seq,rpc,req) in [(1,RpcName::PaidEventPoint,&fill),(2,RpcName::SetPassReward,&claim)] {
+            execute(&state,&session,GameplayCall { rpc,locale:"en",request:req,
+                clock,sequence:Some(seq),raw_request:&[] }).await.unwrap();
+        }
+        let usn = session.identity.usn;
+        let pass = state.database.execute(move |db| db.pass_snapshot(usn)).await.unwrap();
+        assert_eq!((pass.progress[0].points,pass.progress[0].version,pass.claims[0].version),(20000,0,0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER extracted from v8"]
+    async fn memories_ad_routes_the_profile_and_accepts_a_new_action() {
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let master = ggfm_master_data::MasterData::open_read_only(&path).unwrap().load_catalog().unwrap();
+
+        let database = DatabaseActor::open(":memory:".into()).unwrap();
+        let clock = DeviceClock::new(500, 0).unwrap();
+        let session = database.execute(move |db| {
+            db.ensure_default_slot(500)?;
+            db.begin_login(b"memories", clock)
+        }).await.unwrap();
+        let state = AppState {
+            database, master: master.into(), session: Default::default(), capability: "test".into(),
+            capability_hash: Vec::new().into(), endpoint: "http://127.0.0.1:1".into(),
+            asset_source: None, startup_notice_emitted: Default::default(),
+        };
+        let req = request("setAdReward", BTreeMap::from([
+            ("I_id".into(),Value::I32(1)), ("Param2".into(),text("5")),
+        ]));
+        for seq in 1..=2 {
+            execute(&state,&session,GameplayCall { rpc: RpcName::SetAdReward, locale: "en",
+                request: &req, clock, sequence: Some(seq), raw_request: &[] }).await.unwrap();
+        }
+        let usn = session.identity.usn;
+        let snapshot = state.database.execute(move |db| db.player_snapshot(usn)).await.unwrap();
+        assert_eq!(snapshot.ad_state[0].day_count, 2);
+        assert_eq!(snapshot.ch3.profiles.iter().find(|p| p.profile_id == 5).unwrap().experience, 200);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER extracted from v8"]
+    async fn cookie_refill_matches_shop_display_and_charges_once() {
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let mut master = ggfm_master_data::MasterData::open_read_only(&path).unwrap().load_catalog().unwrap();
+        assert_eq!(master.shop(31).unwrap().sell_value, 100);
+        for _ in 0..2 {
+            crate::apply_memorial_shop_policy(&mut master).unwrap();
+            let row = master.game_data["Shop"].iter().find(|r| master_i64(r,"id")==Some(31)).unwrap();
+            assert_eq!(master_i64(row, "sellvalue"), Some(10));
+            assert_eq!(master.shop(31).unwrap().sell_value, 10);
+            assert_eq!(master.shop(13).unwrap().sell_value, 100);
+        }
+        let clock = DeviceClock::new(500, 0).unwrap();
+        let database = DatabaseActor::open(":memory:".into()).unwrap();
+        let session = database.execute(move |db| {
+            let user = db.ensure_default_slot(500)?;
+            db.grant_currency(user.usn, CurrencyKind::Chocolate, 10.0, "initial", 500)?;
+            db.begin_login(b"refill", clock)
+        }).await.unwrap();
+        let state = AppState {
+            database, master: master.into(), session: Default::default(), capability: "test".into(),
+            capability_hash: Vec::new().into(), endpoint: "http://127.0.0.1:1".into(),
+            asset_source: None, startup_notice_emitted: Default::default(),
+        };
+        let usn = session.identity.usn;
+        let rewards = reward_group(&state, 1021, 1.0);
+        assert_eq!(rewards, vec![RewardGrant { reward_type: 1, reward_id: 11, amount: 60.0 }]);
+        let req = request("buyShop", BTreeMap::from([("Idx".into(), Value::I32(31))]));
+        let call = |seq| GameplayCall { rpc: RpcName::BuyShop, locale: "en", request: &req,
+            clock, sequence: Some(seq), raw_request: &[] };
+        for _ in 0..2 {
+            execute(&state, &session, call(1)).await.unwrap();
+            assert_eq!(state.database.execute(move |db| db.currency(usn, CurrencyKind::Chocolate)).await.unwrap(), 0.0);
+            let ap = state.database.execute(move |db| db.ch3_snapshot_raw(usn)).await.unwrap().energy;
+            assert_eq!((ap.amount, ap.cap), (260, 200));
+        }
+        assert!(execute(&state, &session, call(2)).await.is_err());
     }
 
     #[tokio::test]

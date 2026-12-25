@@ -301,6 +301,7 @@ name = "ggfm-persistence-sqlite"
 version = "0.1.0"
 dependencies = [
  "ggfm-domain",
+ "ggfm-policy-memorial",
  "rusqlite",
  "serde",
  "serde_json",

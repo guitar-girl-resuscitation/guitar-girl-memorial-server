@@ -481,6 +481,19 @@ pub(crate) fn memorial_costume_fan_bonus(master: &MasterCatalog, row: &ggfm_mast
 
 fn apply_memorial_shop_policy(master: &mut MasterCatalog) -> Result<(), String> {
     let policy = ggfm_policy_memorial::MemorialPolicy::default();
+    // The AP dialog looks up this hidden Shop row by ID. Leave its visibility,
+    // currency and 60-cookie reward intact. Apply the same price to buyShop.
+    if let Some(refill) = master.shops.iter_mut().find(|row| row.id == 31) {
+        if refill.reward_group != 1021 || refill.sell_type != 1 ||
+            ![100, policy.ch3_refill_chocolate].contains(&refill.sell_value) {
+            return Err("unexpected CH3 refill product".into());
+        }
+        let row = master.game_data.get_mut("Shop")
+            .and_then(|rows| rows.iter_mut().find(|row| master_row_i64(row, "id") == Some(31)))
+            .ok_or("missing CH3 refill in client Shop table")?;
+        refill.sell_value = policy.ch3_refill_chocolate;
+        row.insert("sellvalue".into(), MasterScalar::Integer(refill.sell_value));
+    }
     let shop_table = master
         .game_data
         .get("Shop")
@@ -1694,7 +1707,7 @@ fn parse_currency_amount(currency: CurrencyKind, value: &str) -> Result<f64, ()>
 }
 
 async fn legacy_rpc(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     Path((category, route_rpc, locale)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: Bytes,
@@ -1805,6 +1818,13 @@ async fn legacy_rpc(
     if handler.mutating && sequence.is_none() {
         return thrift_error(spec, clock.unix_seconds, 994, "missing request sequence");
     }
+    if let Some(raw) = form.production.as_deref() {
+        let Ok(snapshot) = ggfm_domain::Production::parse(raw) else {
+            return thrift_error(spec, clock.unix_seconds, 994, "invalid production snapshot");
+        };
+        state.database = state.database.with_production(snapshot);
+        runtime_log(&format!("diag reward production ready rpc={rpc} seq={sequence:?}"));
+    }
     let data = match gameplay::execute(
         &state,
         &session,
@@ -1884,6 +1904,7 @@ async fn legacy_rpc(
 struct GameForm {
     call: Option<String>,
     tapsonic_data: Option<String>,
+    production: Option<String>,
 }
 
 fn resolve_wire_rpc<'a>(route_rpc: &'a str, form: &'a GameForm) -> Option<&'a str> {
@@ -1900,6 +1921,7 @@ fn parse_game_form(body: &[u8]) -> GameForm {
         match key.as_ref() {
             "call" => result.call = Some(value.into_owned()),
             "tapsonic_data" => result.tapsonic_data = Some(value.into_owned()),
+            "ggfm_production" => result.production = Some(value.into_owned()),
             _ => {}
         }
     }
@@ -2337,6 +2359,7 @@ mod tests {
         let form = GameForm {
             call: Some("main".to_owned()),
             tapsonic_data: Some("payload".to_owned()),
+            production: None,
         };
         assert_eq!(resolve_wire_rpc("Request", &form), Some("main"));
         assert_eq!(resolve_wire_rpc("main", &form), Some("main"));

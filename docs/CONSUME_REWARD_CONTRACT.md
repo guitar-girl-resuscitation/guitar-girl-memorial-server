@@ -1,8 +1,7 @@
 # Consume rewards: mailbox, Shop and Star Pass
 
-Status (2026-09-05): client semantics confirmed; mail ID preservation fixed in
-source. Shared server-side multiplier settlement is NOT yet implemented and
-must not be described as validated gameplay parity.
+Production multipliers are resolved at claim time in the same SQLite transaction
+as the reward. The original Consume ID and multiplier stay in the client response.
 
 ## Evidence boundary
 
@@ -63,10 +62,9 @@ The production getter names are `GetLikePerTapWithBuff`,
 `GetLikePerSecWithBuff`, `GetHeartPerSecWithBuff`, and
 `GetNotePerTapWithBuff`, in the order listed above. For nonnegative finite
 inputs the precision-2 BigInteger scaling helper is equivalent to
-`basis * trunc(multiplier * 100) / 100`, with integer division. The complete
-with-buff production bases still need implementation and test vectors.
+`basis * trunc(multiplier * 100) / 100`, with integer division.
 
-## Implemented this increment
+## Settlement
 
 - `domain::ConsumeReward` classifies all 11 IDs with their channel and unit.
 - Gameplay-generated mail retains its original Consume ID and channel in
@@ -79,31 +77,14 @@ with-buff production bases still need implementation and test vectors.
   Shop, Pass and the other reward commands; CH2 viewers stay in area 2.
 - Non-unit bonus tests exercise Shop, Pass and mail together, both channels,
   replay, and another USN. Fan overflow/nonfinite values reject the transaction.
-- Currency selection is now a full localized list with an input dialog in
-  Patch source. The new DEX compiles; no device/package acceptance yet.
-
-## Remaining work before packaging
-
-The existing `apply_reward_grant` and `apply_stored_reward` still add production
-multiplier IDs 4/7/10 as literal balances. Consume 8/9 have been corrected.
-Preserving wire IDs alone does NOT prove correct persistent production credit;
-the old Shop tests are not an arithmetic oracle for those remaining paths.
-
-1. Implement/test the production bases, BigInteger scaling and numeric limits.
-2. Introduce one shared resolution path for Shop, Pass, ads and providePost.
-   Keep the wire reward and resolved credit distinct; resolve once from a
-   consistent pre-grant snapshot inside the claiming transaction.
-3. Retain the now-tested separation of channel 2 viewers and channel 1 fans.
-4. Change Memorial mail input to multipliers for Likes, notes and CH1 fans,
-   counts for chocolate/candy, with matching localized labels and mail copy.
-   The current admin endpoint still constructs a plain `Reward::Currency`;
-   this audit does not claim that endpoint has been converted.
-5. Finish source-level list/input tests and verify the Unity-thread handoff on
-   device; the backend endpoint must be converted before packaging this UI.
-6. Test non-unit bases (not just basis=1), post-send production upgrades,
-   display versus credit, replay, two USNs, restart and late userSave. Do not
-   rely on a later client save to repair an incorrectly committed reward.
-
-The historical mailbox notes describing fixed fan grants/current-balance
-cards are superseded by this static evidence. Those earlier observations
-were symptoms, not a confirmed definition of the reward unit.
+- For reward calls, the Patch reads the four buff-aware production values from
+  Unity on the request thread. It sends their exact decimal representations in
+  the local form field `ggfm_production` outside the original Thrift payload.
+  The snapshot belongs to a single request and is excluded from the replay key.
+- The server adds both CH1 rates before scaling and keeps the CH2 rates
+  separate. It uses integer arithmetic for the resulting credit. Replays never
+  recalculate a previously committed grant, even if production changed.
+- A legacy client or unavailable getter can omit the snapshot. In that case
+  the client still receives the multiplier, and the next client save supplies
+  the GP balance. A process exit before that save can lose the unsaved gain.
+  A malformed snapshot rejects the request before mutation.

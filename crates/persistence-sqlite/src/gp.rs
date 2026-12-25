@@ -65,14 +65,20 @@ pub(crate) fn migrate_v4(db: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Float currencies retain their protocol representation, but additions must
-/// not persist infinity even if both operands were individually finite.
+// Largest safe whole number shared by SQLite REAL and the client's double.
+// Keep legacy over-cap balances spendable without awarding additional units.
+pub(crate) const MAX_SAFE_UNITS: f64 = 9_007_199_254_740_991.0;
+
 pub(crate) fn credit_currency(db: &Connection, usn: Usn, kind: CurrencyKind, amount: f64) -> Result<(), StoreError> {
     if kind.is_gp() { return credit(db, usn, kind, amount); }
     if !amount.is_finite() || amount < 0.0 { return Err(DomainError::InvalidAmount.into()); }
     let old: f64 = db.query_row("SELECT amount FROM currencies WHERE usn=?1 AND kind=?2",
         params![usn,kind.key()], |r| r.get(0))?;
-    let next = old + amount;
+    let next = match kind {
+        CurrencyKind::Chocolate | CurrencyKind::Candy | CurrencyKind::Fans =>
+            (old + amount).min(MAX_SAFE_UNITS.max(old)),
+        _ => old + amount,
+    };
     if !next.is_finite() { return Err(DomainError::AmountTooLarge.into()); }
     db.execute("UPDATE currencies SET amount=?1 WHERE usn=?2 AND kind=?3", params![next,usn,kind.key()])?;
     Ok(())

@@ -325,6 +325,234 @@ fn guide_each_task_and_reward_remain_independent_through_four_stage_restarts() {
 }
 
 #[test]
+fn production_snapshot_credits_mail_shop_and_pass_once_without_changing_the_wire() {
+    let (mut db, user) = setup();
+    let session = db.begin_login(b"gp", DeviceClock::new(200, 0).unwrap()).unwrap();
+    db.production = Some(std::sync::Arc::new(ggfm_domain::Production::parse("37,63,123,456").unwrap()));
+    let make = |seq| RpcMutation {
+        nonce: session.nonce, identity: user.clone(), request_seq: seq, rpc: "reward".into(),
+        idempotency_key: format!("reward:{seq}"), committed_at: 200 + seq,
+    };
+    for (id, currency, basis) in [
+        (4, CurrencyKind::Ch1Like, 100), (7, CurrencyKind::Ch2Like, 123),
+        (10, CurrencyKind::Ch2Note, 456),
+    ] {
+        let grant = RewardGrant { reward_type: 1, reward_id: id, amount: 1000.0 };
+        let seq = i64::from(id) * 3;
+        let command = RewardPurchaseCommand {
+            transaction_id: format!("purchase:{id}"), purchase_kind: "shop".into(),
+            target_id: i64::from(id), cost: None, rewards: vec![grant.clone()], ad_progression: None,
+        };
+        let tx = db.connection.transaction().unwrap();
+        queue_reward_mail_tx(&tx, user.usn, seq, "s", "b", &grant, 200).unwrap();
+        tx.commit().unwrap();
+        for n in 0..2 {
+            let shop = db.purchase_rewards(&make(seq), command.clone()).unwrap();
+            let pass = db.claim_pass_reward(&make(seq+1),1,0,0,id,0,std::slice::from_ref(&grant),1,0).unwrap();
+            let mail = db.claim_mail_rpc(&make(seq+2),seq).unwrap();
+            if n == 0 {
+                assert_eq!(shop.rewards, vec![grant.clone()]);
+                assert_eq!(pass.rewards, vec![grant.clone()]);
+                assert_eq!(mail, Some(grant.clone()));
+            } else {
+                assert!(shop.rewards.is_empty() && pass.rewards.is_empty() && mail.is_none());
+            }
+            assert_eq!(db.currency(user.usn,currency).unwrap(), f64::from(basis * 3000));
+        }
+    }
+}
+
+#[test]
+fn memories_ad_applies_the_displayed_level_width_inside_the_transaction() {
+    let (mut db, user) = setup();
+    let session = db.begin_login(b"memories", DeviceClock::new(200, 0).unwrap()).unwrap();
+    let grant = ggfm_domain::AdProfileGrant {
+        profile_id: 5, min_exp: 100, max_exp: 300,
+        level_thresholds: vec![(1,0,0),(2,50,0),(7,2550,0),(8,4150,0),(9,6350,0),(10,9350,0),(11,13350,0)],
+    };
+    assert_eq!(grant.experience_at(1), 100);
+    assert_eq!(grant.experience_at(7), 160);
+    assert_eq!(grant.experience_at(8), 220);
+    assert_eq!(grant.experience_at(10), 300);
+    db.connection.execute("INSERT INTO affection(usn,follower_id,experience,level) VALUES(?1,5,4100,7)", [user.usn]).unwrap();
+    for (seq, xp) in [(1,4260),(2,4480)] {
+        let mutation = RpcMutation { nonce: session.nonce, identity: user.clone(), request_seq: seq,
+            rpc:"setAdReward".into(), idempotency_key:format!("memories:{seq}"), committed_at: 200+seq*600 };
+        let result = db.grant_ad_reward(&mutation,1,0,vec![],Some(grant.clone())).unwrap();
+        let profile = result.profile.unwrap();
+        assert_eq!((profile.profile_id,profile.level,profile.experience), (5,8,xp));
+    }
+}
+
+#[test]
+fn daily_missions_roll_at_local_midnight_and_do_not_reuse_yesterdays_claims() {
+    let (mut db, user) = setup();
+    let clock = DeviceClock::new(6 * 3600 - 1, -360).unwrap();
+    let session = db.begin_login(b"daily",clock).unwrap();
+    let daily = |db: &mut Database, clock| db.player_snapshot_at(user.usn,clock).unwrap()
+        .daily_missions.into_iter().map(|p|(p.quantity as i64,p.level)).collect::<Vec<_>>();
+    let fresh = vec![(1,1),(0,1),(0,1),(0,1),(0,1),(0,1)];
+    assert_eq!(daily(&mut db, clock),fresh);
+    let claim = |db: &mut Database, seq, time:DeviceClock, level, quantity| {
+        let m = RpcMutation { nonce:session.nonce, identity:user.clone(), request_seq:seq,
+            rpc:"setGameReward".into(), idempotency_key:format!("daily:{seq}"), committed_at:time.unix_seconds };
+        db.claim_game_reward(&m,GameRewardClaimCommand {
+            kind:"daily_mission".into(),id:2,level,quantity,threshold:2000.,
+            local_day:time.local_epoch_day(),
+            reward:Some(RewardGrant {reward_type:1,reward_id:1,amount:10.}),
+        })
+    };
+    claim(&mut db,1,clock,1,2000.).unwrap();
+    assert!(claim(&mut db,2,clock,2,2000.).is_err());
+    assert_eq!(daily(&mut db,clock)[1],(2000,2));
+    let next = DeviceClock::new(clock.unix_seconds+1,-360).unwrap();
+    assert_eq!(daily(&mut db,next),fresh);
+    assert!(claim(&mut db,3,next,1,0.).is_err());
+    claim(&mut db,4,next,1,2000.).unwrap();
+    db.begin_login(b"daily-reload",next).unwrap();
+    assert_eq!(daily(&mut db,next)[1],(2000,2));
+    assert_eq!(db.currency(user.usn,CurrencyKind::Chocolate).unwrap(),20.);
+}
+
+#[test]
+fn daily_autosave_rebases_only_stale_counters_across_local_midnight() {
+    let (mut db, user) = setup();
+    let clock = |time| DeviceClock::new(time, -360).unwrap();
+    let session = db.begin_login(b"overnight",clock(21590)).unwrap();
+    let save = |db: &mut Database, nonce, seq, time, raw| {
+        let m = RpcMutation { nonce, identity:user.clone(), request_seq:seq,
+            rpc:"userSave".into(), idempotency_key:format!("save:{time}"), committed_at:time };
+        let patch = ggfm_domain::UserSavePatch {
+            mission_local_day:Some(clock(time).local_epoch_day()),
+            daily_missions:vec![ggfm_domain::ProgressSavePatch {id:2,quantity:raw,quantity_text:None}],
+            ..Default::default()
+        };
+        db.merge_user_save(&m,&patch,"",10,&[]).unwrap();
+        db.player_snapshot(user.usn).unwrap().daily_missions[1].quantity
+    };
+    assert_eq!(save(&mut db,session.nonce,1,21599,2000.),2000.);
+    db.player_snapshot_at(user.usn,clock(21600)).unwrap();
+    assert_eq!(save(&mut db,session.nonce,2,21601,2000.),0.);
+    assert_eq!(save(&mut db,session.nonce,3,21602,2003.),3.);
+    assert_eq!(save(&mut db,session.nonce,4,21603,4.),4.);
+    assert_eq!(save(&mut db,session.nonce,5,21604,2000.),2000.);
+    assert_eq!(save(&mut db,session.nonce,6,108000,2000.),0.);
+    let next = db.begin_login(b"next",clock(108001)).unwrap();
+    assert_eq!(save(&mut db,next.nonce,1,108002,2000.),2000.);
+}
+
+#[test]
+fn ch3_gifts_match_receipts_across_the_original_inventory_limit() {
+    let (mut db, user) = setup();
+    let session = db.begin_login(b"gift-cap",DeviceClock::new(101,0).unwrap()).unwrap();
+    db.connection.execute("INSERT INTO gifts(usn,gift_id,quantity) VALUES(?1,1,999995),(?1,2,1000001)",[user.usn]).unwrap();
+    let m = RpcMutation { nonce:session.nonce,identity:user.clone(),request_seq:1,rpc:"chThirdStage".into(),
+        idempotency_key:"gift-cap".into(),committed_at:102 };
+    let stage = Ch3StageDefinition { stage_id:1001,chapter:1,stage_index:1,story:false };
+    let drops = [1,2].into_iter().map(|reward_id| RewardGrant { reward_type:11,reward_id,amount:40. }).collect();
+    let out = db.settle_ch3_stage(&m,stage,None,3,500,5,200,drops,0,vec![]).unwrap();
+    assert_eq!(out.rewards.len(),2);
+    assert!(out.rewards.iter().all(|r| r.amount == 40.));
+    let amount = |id: i64| db.connection.query_row("SELECT quantity FROM gifts WHERE usn=?1 AND gift_id=?2",
+        params![user.usn,id], |r| r.get::<_,i64>(0)).unwrap();
+    assert_eq!((amount(1),amount(2)),(1000035,1000041));
+}
+
+#[test]
+fn ad_callbacks_allow_new_actions_but_not_replays_and_reset_daily() {
+    let (mut db, user) = setup();
+    let session = db.begin_login(b"ad", DeviceClock::new(200, 0).unwrap()).unwrap();
+
+    for (seq, now, count, total, issued) in [
+        (1,200,1,1,true), (2,201,2,2,true), (3,202,3,3,true),
+        (4,203,4,4,true), (5,204,5,5,true), (6,205,6,6,true),
+        (7,86410,1,7,true),
+    ] {
+        let mutation = RpcMutation {
+            nonce: session.nonce, identity: user.clone(), request_seq: seq, rpc: "setAdReward".into(),
+            idempotency_key: format!("ad:{seq}"), committed_at: now,
+        };
+        for replay in [false,true] {
+            let out = db.grant_ad_reward(&mutation,1,now/86400,
+                vec![RewardGrant { reward_type: 1, reward_id: 2, amount: 1.0 }],None).unwrap();
+            assert_eq!((out.day_count,out.total_count), (count,total));
+            assert_eq!(!out.rewards.is_empty(), issued && !replay);
+            assert_eq!(db.currency(user.usn,CurrencyKind::Candy).unwrap(), f64::from(total));
+        }
+    }
+}
+
+#[test]
+fn ch3_refills_settle_elapsed_minutes_once_and_keep_partial_ticks() {
+    let (mut db, user) = setup();
+    let session = db.begin_login(b"ap", DeviceClock::new(1000, 0).unwrap()).unwrap();
+    db.connection.execute(
+        "UPDATE ch3_energy SET amount=50,cap=200,calculated_at=1000 WHERE usn=?1",
+        [user.usn],
+    ).unwrap();
+    for (seq, now, amount, expected, anchor) in [
+        (1, 1119, 25.0, 76, 1060),
+        (2, 1120, 60.0, 137, 1120),
+        (3, 1175, 100.0, 237, 1175),
+    ] {
+        let mutation = RpcMutation {
+            nonce: session.nonce, identity: user.clone(), request_seq: seq,
+            rpc: "setAdReward".into(), idempotency_key: format!("ap:{seq}"), committed_at: now,
+        };
+        for _ in 0..2 {
+            db.grant_ad_reward(&mutation, 2, 0, vec![
+                RewardGrant { reward_type: 1, reward_id: 11, amount }
+            ], None).unwrap();
+            let value = db.ch3_snapshot_raw(user.usn).unwrap().energy;
+            assert_eq!((value.amount, value.calculated_at), (expected, anchor));
+        }
+    }
+    assert_eq!(db.ch3_snapshot_at(user.usn,9000,200).unwrap().energy.amount,237);
+    let m = RpcMutation { nonce:session.nonce,identity:user.clone(),request_seq:4,rpc:"chThirdStage".into(),
+        idempotency_key:"spend-excess".into(),committed_at:9200 };
+    let stage = Ch3StageDefinition { stage_id:1001,chapter:1,stage_index:1,story:false };
+    db.settle_ch3_stage(&m,stage,None,3,500,40,200,vec![],0,vec![]).unwrap();
+    for (now, expected) in [(9259,197),(9260,198),(9600,200)] {
+        assert_eq!(db.ch3_snapshot_at(user.usn,now,200).unwrap().energy.amount,expected);
+    }
+}
+
+#[test]
+fn ordinary_currency_saturation_preserves_spending_and_exchange_funds() {
+    let (mut db, user) = setup();
+    let session = db.begin_login(b"currency-limit",DeviceClock::new(100,0).unwrap()).unwrap();
+    let cap = gp::MAX_SAFE_UNITS;
+    for kind in [CurrencyKind::Candy, CurrencyKind::Chocolate, CurrencyKind::Fans] {
+        for (index, amount) in [cap-1., 20., 1.].into_iter().enumerate() {
+            db.grant_currency(user.usn, kind, amount, &format!("{}-{index}",kind.key()),101).unwrap();
+        }
+        assert_eq!(db.currency(user.usn,kind).unwrap(),cap);
+    }
+    let m = |seq| RpcMutation { nonce:session.nonce, identity:user.clone(),request_seq:seq,
+        rpc:"exchange".into(), idempotency_key:format!("exchange-{seq}"), committed_at:102 };
+    assert!(db.exchange_currency(&m(1),CurrencyKind::Candy).is_err());
+    assert_eq!(db.currency(user.usn,CurrencyKind::Candy).unwrap(),cap);
+    let tx = db.connection.transaction().unwrap();
+    deduct_currency(&tx,user.usn,CurrencyKind::Chocolate,1.).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(db.exchange_currency(&m(2),CurrencyKind::Candy).unwrap(),(cap,cap-50.));
+}
+
+#[test]
+fn oversized_rewards_roll_back_the_entire_grant() {
+    let (mut db, user) = setup();
+    let session = db.begin_login(b"overflow",DeviceClock::new(100,0).unwrap()).unwrap();
+    for (seq,kind,id) in [(1,11,1),(2,1,11)] {
+        let m = RpcMutation { nonce:session.nonce,identity:user.clone(),request_seq:seq,rpc:"setAdReward".into(),
+            idempotency_key:format!("oversized:{seq}"),committed_at:101 };
+        let reward = |amount| RewardGrant { reward_type:kind,reward_id:id,amount };
+        assert!(db.grant_ad_reward(&m,2,0,vec![reward(1.),reward(f64::from(i32::MAX))],None).is_err());
+        assert_eq!(db.ch3_snapshot_raw(user.usn).unwrap().energy.amount,200);
+        assert!(db.player_snapshot(user.usn).unwrap().gifts.is_empty());
+    }
+}
+
+#[test]
 fn ch3_energy_recovers_while_server_is_closed_without_login_date_side_effects() {
     let (mut db, user) = setup();
     let other = db.create_slot("Other energy", 100).unwrap();
@@ -344,11 +572,12 @@ fn ch3_energy_recovers_while_server_is_closed_without_login_date_side_effects() 
     db.backup_to(&path).unwrap();
     drop(db);
     let mut reopened = Database::open(&path).unwrap();
-    // No ticking task ran between 200 and 207. Offset is intentionally not
-    // involved in elapsed-duration restoration.
+    // Offline recovery and repeated reads retain the 59-second remainder.
+    let partial = reopened.ch3_snapshot_at(user.usn, 679, 25).unwrap().energy;
+    assert_eq!((partial.amount, partial.calculated_at), (10, 620));
     assert_eq!(
         reopened
-            .ch3_snapshot_at(user.usn, 207, 25)
+            .ch3_snapshot_at(user.usn, 679, 25)
             .unwrap()
             .energy
             .amount,
@@ -356,11 +585,11 @@ fn ch3_energy_recovers_while_server_is_closed_without_login_date_side_effects() 
     );
     assert_eq!(
         reopened
-            .ch3_snapshot_at(user.usn, 207, 25)
+            .ch3_snapshot_at(user.usn, 680, 25)
             .unwrap()
             .energy
             .amount,
-        10
+        11
     );
     assert_eq!(
         reopened
@@ -368,11 +597,11 @@ fn ch3_energy_recovers_while_server_is_closed_without_login_date_side_effects() 
             .unwrap()
             .energy
             .amount,
-        10
+        11
     );
     assert_eq!(
         reopened
-            .ch3_snapshot_at(user.usn, 193, 25)
+            .ch3_snapshot_at(user.usn, 310, 25)
             .unwrap()
             .energy
             .amount,

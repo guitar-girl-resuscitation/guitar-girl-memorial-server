@@ -63,7 +63,7 @@ The authoritative values live in [the versioned policy](policy/memorial-policy.j
 - Purchasable clothes/guitars cost 10 in their original currency; like-priced unlocks follow the progression policy. Story, pass and legacy reward sources remain distinct.
 - Non-default CH1 clothes/guitars use 30%/20% bonuses; CH2 uses each category's original maximum.
 - Skill cooldowns are 0.1×, reset is five minutes, and encore starts at one hour with level-based reductions.
-- Affection thresholds remain original; CH3 rewards are accelerated. CH3 energy capacity is 200 and regeneration is one point per second.
+- Affection thresholds stay unchanged. CH3 drops are multiplied by 10. Energy regenerates by one point per minute up to 200. A 60-point refill costs 10 chocolates.
 - Passes rotate daily by device-local date; manual selection resets the save's rotation anchor. Free and star-tier claims are stored separately.
 - Legacy-item mail contains one item per message and rejects already-owned or already-pending unique items.
 

@@ -36,6 +36,17 @@ impl GpAmount {
         Ok(Self(&self.0 - &other.0))
     }
 
+    /// Match the client's precision-2 scale. Never convert the production
+    /// basis itself to a float, including for balances larger than 1 DB.
+    pub fn production_credit(&self, multiplier: f64) -> Result<Self, DomainError> {
+        let hundredths = Self::from_legacy(multiplier * 100.0)?;
+        let result = Self((&self.0 * hundredths.0) / 100u32);
+        if result.to_string().len() > MAX_GP_DIGITS {
+            return Err(DomainError::AmountTooLarge);
+        }
+        Ok(result)
+    }
+
     pub fn finite_double(&self) -> Option<f64> {
         self.0.to_f64().filter(|v| v.is_finite())
     }
@@ -61,6 +72,15 @@ impl<'de> Deserialize<'de> for GpAmount {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiplier_truncates_twice_without_rounding_the_basis() {
+        let basis = GpAmount::parse("123").unwrap();
+        assert_eq!(basis.production_credit(1.239).unwrap().to_string(), "151");
+        let large = GpAmount::parse(&format!("1{}7", "0".repeat(318))).unwrap();
+        assert_eq!(large.production_credit(1000.0).unwrap().to_string(), format!("{large}000"));
+        assert!(large.production_credit(f64::NAN).is_err());
+        assert!(GpAmount::parse(&"9".repeat(MAX_GP_DIGITS)).unwrap().production_credit(2.0).is_err());
+    }
     #[test]
     fn exact_beyond_double_and_reject_before_unbounded_parsing() {
         let n = GpAmount::parse(&format!("1{}", "0".repeat(318))).unwrap();

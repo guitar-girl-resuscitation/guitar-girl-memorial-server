@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "followerGiftLimit": 2147483647,
   "followerGiftIcons": {
     "1": "icon_gift_gingerman",
     "2": "icon_gift_chocomilk",
@@ -48,7 +49,8 @@
   "encoreBaseSeconds": 3600.0,
   "maxSingleStageEnergyCost": 5,
   "ch3EnergyCap": 200,
-  "ch3EnergyRestoreSeconds": 1,
+  "ch3EnergyRestoreSeconds": 60,
+  "ch3RefillChocolate": 10,
   "ch3RewardMultiplier": 10,
   "ch3ProfileExpPerClear": 450,
   "passPointMultiplier": 10,
@@ -97,7 +99,7 @@
     "maximumSingleStageCost": 5,
     "maximumSingleStageCostSource": "audited-client-8.0.0-constant",
     "energyCap": 200,
-    "energyRestoreSecondsPerPoint": 1,
+    "energyRestoreSecondsPerPoint": 60,
     "scoreArithmetic": "client-arm64-float32",
     "settlementStar": "current-run",
     "mapStar": "historical-maximum"

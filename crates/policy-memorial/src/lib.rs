@@ -42,7 +42,7 @@ pub const DEFAULT_SETTINGS: [(&str, &str); 10] = [
     ("weather_snow", "N"),
     ("check_time_cheat", "N"),
     ("ap_max", "200"),
-    ("ap_time", "1"),
+    ("ap_time", "60"),
     ("ap_use", "5"),
     ("character_exp", "450"),
 ];
@@ -51,6 +51,7 @@ pub const DEFAULT_SETTINGS: [(&str, &str); 10] = [
 #[serde(rename_all = "camelCase")]
 pub struct MemorialPolicy {
     pub version: u32,
+    pub follower_gift_limit: i32,
     pub follower_gift_icons: BTreeMap<i64, String>,
     pub legacy_items: Vec<LegacyItemPolicy>,
     pub progression_multiplier: f64,
@@ -63,6 +64,7 @@ pub struct MemorialPolicy {
     pub max_single_stage_energy_cost: i64,
     pub ch3_energy_cap: i64,
     pub ch3_energy_restore_seconds: i64,
+    pub ch3_refill_chocolate: i64,
     pub ch3_reward_multiplier: i64,
     pub ch3_profile_exp_per_clear: i64,
     pub pass_point_multiplier: i64,
@@ -379,6 +381,10 @@ mod tests {
             MAX_SINGLE_STAGE_ENERGY_COST
         );
         assert_eq!(memorial_ch3_energy_cap(), 200);
+        assert_eq!(parsed.ch3_energy_restore_seconds, 60);
+        assert!(DEFAULT_SETTINGS.contains(&("ap_time", parsed.ch3_energy_restore_seconds.to_string().as_str())));
+        assert_eq!(parsed.ch3_refill_chocolate, 10);
+        assert_eq!(parsed.ch3_reward_multiplier, 10);
         assert_eq!(POLICY_SHA256.len(), 64);
         assert!(POLICY_SHA256.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(DEFAULT_SETTINGS.len(), 10);

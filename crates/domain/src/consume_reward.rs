@@ -4,6 +4,35 @@ use crate::CurrencyKind;
 use crate::DomainError;
 use std::collections::BTreeMap;
 
+/// Snapshot from Unity's buff-aware getters, valid for just one request.
+#[derive(Clone, Debug)]
+pub struct Production {
+    likes: crate::GpAmount,
+    hearts: crate::GpAmount,
+    notes: crate::GpAmount,
+}
+
+impl Production {
+    pub fn parse(value: &str) -> Result<Self, DomainError> {
+        let mut fields = value.split(',');
+        let mut next = || crate::GpAmount::parse(fields.next().unwrap_or_default());
+        let likes = next()?.checked_add(&next()?)?;
+        let hearts = next()?;
+        let notes = next()?;
+        if fields.next().is_some() { return Err(DomainError::InvalidAmount); }
+        Ok(Self { likes, hearts, notes })
+    }
+
+    pub fn credit(&self, id: i32, amount: f64) -> Result<crate::GpAmount, DomainError> {
+        match id {
+            4 => &self.likes,
+            7 => &self.hearts,
+            10 => &self.notes,
+            _ => return Err(DomainError::InvalidAmount),
+        }.production_credit(amount)
+    }
+}
+
 /// Runtime-only master projection, not a player save and not original assets.
 #[derive(Clone, Debug, Default)]
 pub struct RewardRules {
