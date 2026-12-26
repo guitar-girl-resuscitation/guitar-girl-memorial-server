@@ -11,6 +11,19 @@ pub(super) fn init(db: &Connection) -> Result<(), StoreError> {
 }
 
 impl Database {
+    /// None outside the unclaimed Master Pack objective, otherwise its readiness.
+    pub fn master_pack_guide(&self, usn: Usn) -> Result<Option<bool>, StoreError> {
+        pack_progress(&self.connection, usn)
+    }
+
+    pub fn assist_master_pack(&mut self, mutation: &RpcMutation) -> Result<(), StoreError> {
+        self.commit_rpc_mutation(mutation, |tx| {
+            let usn = mutation.identity.usn;
+            pack_progress(tx, usn)?.ok_or(DomainError::Locked)?;
+            record(tx, usn, "CheckMasterPackage", 1.0)
+        })
+    }
+
     pub fn configure_guide_targets(
         &mut self,
         targets: Vec<(i64, i64, String, f64)>,
@@ -36,6 +49,19 @@ impl Database {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn pack_progress(db: &Connection, usn: Usn) -> Result<Option<bool>, StoreError> {
+    Ok(db.query_row(
+        "SELECT COALESCE(c.quantity,0)>=t.goal FROM follower_quests q
+         JOIN temp.guide_targets t ON t.stage=q.stage_id AND t.slot=1 AND t.event='CheckMasterPackage'
+         LEFT JOIN quest_conditions c ON c.usn=q.usn AND c.chain_id=q.chain_id
+             AND c.stage_id=q.stage_id AND c.condition_id=t.slot
+         WHERE q.usn=?1 AND q.chain_id=1 AND q.stage_id=14 AND q.completed=0
+             AND COALESCE(c.claimed,0)=0
+             AND q.stage_id=(SELECT MAX(stage_id) FROM follower_quests WHERE usn=?1 AND chain_id=1)",
+        [usn], |row| row.get(0),
+    ).optional()?)
 }
 
 pub(super) fn on_enter(tx: &Connection, usn: Usn) -> Result<(), StoreError> {

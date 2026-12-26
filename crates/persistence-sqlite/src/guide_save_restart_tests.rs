@@ -26,6 +26,58 @@ fn manual_removal_is_atomic_scoped_and_not_quest_spending() {
 }
 
 #[test]
+fn direct_master_pack_purchase_is_visible_before_relogin() {
+    let (mut db, player) = setup();
+    db.configure_guide_targets(vec![(14,1,"CheckMasterPackage".into(),1.)]).unwrap();
+    let session = db.begin_login(b"direct-pack", DeviceClock::new(100, 0).unwrap()).unwrap();
+    let usn = player.usn;
+    db.connection.execute("INSERT INTO follower_quests(usn,chain_id,stage_id,updated_at)
+        VALUES(?1,1,14,100)", [usn]).unwrap();
+    let call = RpcMutation {
+        nonce: session.nonce, identity: player, request_seq: 1,
+        rpc: "buyShop".into(), idempotency_key: "direct-pack:1".into(), committed_at: 101,
+    };
+    assert_eq!(db.master_pack_guide(usn).unwrap(), Some(false));
+    db.purchase_rewards(&call, RewardPurchaseCommand {
+        transaction_id: "direct-pack".into(), purchase_kind: "shop".into(), target_id: 50006,
+        cost: None, rewards: vec![RewardGrant { reward_type: 1, reward_id: 1, amount: 1.0 }],
+        ad_progression: None,
+    }).unwrap();
+    assert_eq!(db.master_pack_guide(usn).unwrap(), Some(true));
+    assert_eq!(db.player_snapshot(usn).unwrap().follower_quests.last().unwrap().condition_values,
+        [1.,0.,0.]);
+}
+
+#[test]
+fn master_pack_assist_only_marks_the_current_unclaimed_objective() {
+    let (mut db, player) = setup();
+    let session = db.begin_login(b"master-pack", DeviceClock::new(100, 0).unwrap()).unwrap();
+    let usn = player.usn;
+    let call = |seq| RpcMutation {
+        nonce: session.nonce, identity: player.clone(), request_seq: seq,
+        rpc: "memorial.masterPack".into(), idempotency_key: format!("pack:{seq}"), committed_at: 100 + seq,
+    };
+    db.configure_guide_targets(vec![(14,1,"CheckMasterPackage".into(),1.)]).unwrap();
+    assert!(db.assist_master_pack(&call(1)).is_err());
+    db.connection.execute("INSERT INTO follower_quests(usn,chain_id,stage_id,updated_at)
+        VALUES(?1,1,14,100)", [usn]).unwrap();
+    assert_eq!(db.master_pack_guide(usn).unwrap(), Some(false));
+    let balance = db.currency(usn, CurrencyKind::Chocolate).unwrap();
+    for seq in [2,2,3] { db.assist_master_pack(&call(seq)).unwrap(); }
+    assert_eq!(db.master_pack_guide(usn).unwrap(), Some(true));
+    let snapshot = db.player_snapshot(usn).unwrap();
+    let quest = snapshot.follower_quests.last().unwrap();
+    assert_eq!(quest.condition_values, [1.,0.,0.]);
+    assert_eq!(quest.claimed, [false;3]);
+    assert_eq!(db.currency(usn, CurrencyKind::Chocolate).unwrap(), balance);
+    assert_eq!(db.connection.query_row("SELECT COUNT(*) FROM purchase_transactions WHERE usn=?1",
+        [usn], |r| r.get::<_,i64>(0)).unwrap(), 0);
+    db.connection.execute("UPDATE quest_conditions SET claimed=1 WHERE usn=?1 AND stage_id=14", [usn]).unwrap();
+    assert_eq!(db.master_pack_guide(usn).unwrap(), None);
+    assert!(db.assist_master_pack(&call(4)).is_err());
+}
+
+#[test]
 fn late_guide_events_are_scoped_capped_and_recover_prior_pack_orders() {
     let (mut db, player) = setup();
     let other = db.create_slot("Other", 100).unwrap();
@@ -54,6 +106,8 @@ fn late_guide_events_are_scoped_capped_and_recover_prior_pack_orders() {
     ];
     for _ in 0..2 { db.configure_guide_targets(targets.clone()).unwrap(); }
     assert_eq!(progress(&db, player.usn), [1.,0.,0.]);
+    assert_eq!(db.master_pack_guide(player.usn).unwrap(), Some(true));
+    assert_eq!(db.master_pack_guide(other.usn).unwrap(), Some(false));
     // This slot has never logged in, so it has no session snapshot.
     assert_eq!(db.connection.query_row("SELECT COUNT(*) FROM quest_conditions WHERE usn=?1",
         [other.usn], |r| r.get::<_,i64>(0)).unwrap(), 0);

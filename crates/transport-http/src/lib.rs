@@ -327,6 +327,7 @@ fn routes(state: AppState) -> Router {
         .route("/memorial/v1/calendar/{action}/{id}", post(gameplay::calendar::change))
         .route("/memorial/v1/balances", get(panel_balances))
         .route("/memorial/v1/events/teacher-ad", get(teacher_ad_event))
+        .route("/memorial/v1/events/master-pack", get(master_pack_event).post(assist_master_pack))
         .route("/memorial/v1/events/skill-reset-ad", post(skill_reset_ad_event))
         .route("/memorial/v1/slots", get(list_slots).post(create_slot))
         .route(
@@ -509,6 +510,21 @@ pub(crate) fn memorial_costume_fan_bonus(master: &MasterCatalog, row: &ggfm_mast
 
 fn apply_memorial_shop_policy(master: &mut MasterCatalog) -> Result<(), String> {
     let policy = ggfm_policy_memorial::MemorialPolicy::default();
+    // getGameDataList supersedes the patched bundle with rows from the original
+    // SQLite asset. Keep Unity's OnOpenShopDetail comparison in sync with both.
+    if let Some(row) = master.game_data.get_mut("Followerquest")
+        .and_then(|rows| rows.iter_mut().find(|r| master_row_i64(r, "id") == Some(14)))
+    {
+        let pack = policy.memorial_shop.items.iter()
+            .find(|item| item.product_id_android == "and_master_pack")
+            .ok_or("missing memorial Master Pack")?;
+        if row.get("conditiontype1") != Some(&MasterScalar::Text("CheckMasterPackage".into()))
+            || !matches!(master_row_i64(row, "condition12"), Some(6 | 50006))
+        {
+            return Err("unexpected Master Pack guide condition".into());
+        }
+        row.insert("condition12".into(), MasterScalar::Real(pack.id as f64));
+    }
     // The AP dialog looks up this hidden Shop row by ID. Leave its visibility,
     // currency and 60-cookie reward intact. Apply the same price to buyShop.
     if let Some(refill) = master.shops.iter_mut().find(|row| row.id == 31) {
@@ -1119,12 +1135,37 @@ async fn panel_balances(State(state): State<AppState>, headers: HeaderMap) -> Re
     let usn = session.identity.usn;
     match state.database.execute(move |db| {
         Ok((db.currency(usn, CurrencyKind::Chocolate)?, db.currency(usn, CurrencyKind::Candy)?,
-            db.state_revision(usn, "unity-save")?))
+            db.state_revision(usn, "unity-save")?, db.master_pack_guide(usn)?))
     }).await {
-        Ok((chocolate, candy, revision)) => Json(serde_json::json!({
-            "chocolate": chocolate, "candy": candy, "saveRevision": revision
+        Ok((chocolate, candy, revision, pack)) => Json(serde_json::json!({
+            "chocolate": chocolate, "candy": candy, "saveRevision": revision,
+            "masterPackGuide": pack
         })).into_response(),
         Err(error) => internal_error(error),
+    }
+}
+
+async fn master_pack_event(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) { return StatusCode::UNAUTHORIZED.into_response(); }
+    let Some(session) = state.session.lock().await.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match state.database.execute(move |db| db.master_pack_guide(session.identity.usn)).await {
+        Ok(Some(true)) => "masterPackViewed".into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn assist_master_pack(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) { return StatusCode::UNAUTHORIZED.into_response(); }
+    let (_, _, mutation) = match admin_write_context(&state, &headers, "memorial.masterPack").await {
+        Ok(context) => context, Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    match state.database.execute(move |db| db.assist_master_pack(&mutation)).await {
+        Ok(()) => "masterPackViewed".into_response(),
+        Err(StoreError::Domain(ggfm_domain::DomainError::Locked)) => StatusCode::CONFLICT.into_response(),
+        Err(error) => admin_mutation_error(error),
     }
 }
 
@@ -2542,6 +2583,22 @@ mod tests {
         assert_eq!(packaged_asset_is_head(&Method::GET), Some(false));
         assert_eq!(packaged_asset_is_head(&Method::HEAD), Some(true));
         assert_eq!(packaged_asset_is_head(&Method::POST), None);
+    }
+
+    #[test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER from 8.0.0"]
+    fn login_master_pack_condition_matches_the_live_shop() {
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let mut master = MasterData::open_read_only(&path).unwrap().load_catalog().unwrap();
+        let condition = |m: &MasterCatalog| {
+            let row = m.game_data["Followerquest"].iter()
+                .find(|r| master_row_i64(r, "id") == Some(14)).unwrap();
+            master_row_i64(row, "condition12")
+        };
+        assert_eq!(condition(&master), Some(6));
+        apply_memorial_shop_policy(&mut master).unwrap();
+        assert_eq!(condition(&master), Some(50006));
+        assert!(master.shop(50006).unwrap().active);
     }
 
     #[test]

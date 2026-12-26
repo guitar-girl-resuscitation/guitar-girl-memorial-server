@@ -26,8 +26,8 @@ pub(crate) mod calendar;
 
 const GAME_DATA_RESPONSE_KEY: &str = "ret";
 
-// Refresh cached event windows when upgrading during an active replay.
-const MASTER_OVERLAY_GENERATION: i64 = 15;
+// Invalidate cached Followerquest rows targeting the retired Master Pack.
+const MASTER_OVERLAY_GENERATION: i64 = 16;
 
 fn master_update_time(clock: DeviceClock, slot_revision: i64) -> i64 {
     let local_midnight_utc = clock.local_epoch_day().saturating_mul(86_400)
