@@ -360,15 +360,43 @@ pub async fn start(config: ServerConfig) -> Result<ServerHandle, String> {
     start_with_transport(config, false).await
 }
 
+fn startup_catalog(config: &ServerConfig) -> Result<MasterCatalog, String> {
+    let disk = MasterData::open_read_only(&config.master_data_path)
+        .and_then(|master| master.load_catalog());
+    match (disk, config.asset_source.as_ref()) {
+        (Ok(master), _) => Ok(master),
+        (Err(error), Some(source)) if error.is_cannot_open() => {
+            startup_progress(config, &format!(
+                "[WARN] master: disk open failed {error:?}; retrying from APK in memory"));
+            const NAME: &str = "ggfm/master.sqlite";
+            let len = source.len(NAME)?.ok_or("packaged master missing")?;
+            if !(100..=ggfm_master_data::MAX_MASTER_IMAGE_BYTES).contains(&len) {
+                return Err(format!("invalid packaged master size {len}"));
+            }
+            let bytes = source.read(NAME)?.ok_or("packaged master unavailable")?;
+            if bytes.len() as u64 != len {
+                return Err("incomplete packaged master".into());
+            }
+            let catalog = MasterData::open_packaged_image(bytes)
+                .and_then(|master| master.load_catalog())
+                .map_err(|e| format!("packaged master validation failed: {e:?}"))?;
+            startup_progress(config, "[INFO] master: recovered from validated APK catalog in memory");
+            Ok(catalog)
+        }
+        (Err(error), _) => {
+            startup_progress(config, &format!("[ERROR] master: detail={error:?}"));
+            Err(error.to_string())
+        }
+    }
+}
+
 pub async fn start_with_transport(config: ServerConfig, in_process: bool) -> Result<ServerHandle, String> {
     startup_progress(&config, "[INFO] master: opening read-only catalog; validating integrity and required tables");
-    let mut master = MasterData::open_read_only(&config.master_data_path)
-        .and_then(|master| master.load_catalog())
+    let mut master = startup_catalog(&config)
         .map_err(|error| {
             startup_progress(&config, &format!("[ERROR] master: catalog loading failed: {error}"));
-            // Preserve SQLite's extended error code and filesystem evidence.
+            // Preserve filesystem evidence alongside the catalog error.
             // Do not delete or recreate player saves to mask catalog failures.
-            startup_progress(&config, &format!("[ERROR] master: detail={error:?}"));
             match fs::metadata(&config.master_data_path) {
                 Ok(metadata) => startup_progress(&config, &format!(
                     "[INFO] master: file={} bytes={} readonly={}",
@@ -376,7 +404,7 @@ pub async fn start_with_transport(config: ServerConfig, in_process: bool) -> Res
                 Err(io_error) => startup_progress(&config, &format!(
                     "[ERROR] master: stat failed: {io_error:?}")),
             }
-            error.to_string()
+            error
         })?;
     startup_progress(&config, &format!("[INFO] master: loaded schema={} source_tables={} costumes={} guitars={} music={} skills={}",
         master.metadata.version, master.metadata.source_table_count, master.costumes.len(),
@@ -2107,6 +2135,49 @@ mod tests {
         assert!(messages.first().unwrap().starts_with("[INFO] master:"));
         assert!(messages.last().unwrap().starts_with("[ERROR] master:"));
         assert!(!messages.iter().any(|line| line.contains("listening") || line.contains("integrity check passed")));
+    }
+
+    #[test]
+    fn missing_catalog_rejects_invalid_asset_before_opening_player_data() {
+        struct Invalid;
+        impl AssetSource for Invalid {
+            fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+                assert_eq!(name, "ggfm/master.sqlite");
+                Ok(Some(vec![0; 512]))
+            }
+        }
+        let config = ServerConfig {
+            database_path: Default::default(),
+            master_data_path: std::env::temp_dir().join("ggfm-absent-master").join("master.sqlite"),
+            capability: "a".repeat(64), clock: DeviceClock::new(100, 0).unwrap(),
+            asset_source: Some(Arc::new(Invalid)), progress: None,
+        };
+        assert!(startup_catalog(&config).err().unwrap().contains("invalid packaged catalog header"));
+    }
+
+    #[test]
+    #[ignore = "requires GGFM_ORIGINAL_MASTER"]
+    fn packaged_catalog_recovers_cantopen_with_same_game_data() {
+        struct Bundled(std::path::PathBuf);
+        impl AssetSource for Bundled {
+            fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+                assert_eq!(name, "ggfm/master.sqlite");
+                fs::read(&self.0).map(Some).map_err(|e| e.to_string())
+            }
+        }
+        let path = std::path::PathBuf::from(std::env::var_os("GGFM_ORIGINAL_MASTER").unwrap());
+        let mut config = ServerConfig {
+            database_path: Default::default(), master_data_path: path.clone(),
+            capability: "a".repeat(64), clock: DeviceClock::new(100, 0).unwrap(),
+            asset_source: None, progress: None,
+        };
+        let expected = startup_catalog(&config).unwrap();
+        config.master_data_path = path.join("missing.sqlite");
+        config.asset_source = Some(Arc::new(Bundled(path)));
+        let recovered = startup_catalog(&config).unwrap();
+        assert_eq!(recovered.metadata, expected.metadata);
+        assert_eq!(recovered.music, expected.music);
+        assert_eq!(recovered.skills, expected.skills);
     }
 
     #[test]

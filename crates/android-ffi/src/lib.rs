@@ -170,6 +170,12 @@ impl AssetSource for AndroidAssetSource {
         }
         let asset = Asset(asset);
         let mut bytes = Vec::new();
+        // Avoid geometric Vec growth while recovering the catalog on low-memory devices.
+        if name.as_bytes() == b"ggfm/master.sqlite" {
+            let length = usize::try_from(unsafe { AAsset_getLength64(asset.0) })
+                .map_err(|_| "invalid packaged catalog length")?;
+            bytes.try_reserve_exact(length).map_err(|_| "cannot allocate packaged catalog")?;
+        }
         let mut buffer = [0_u8; 64 * 1024];
         loop {
             let read =

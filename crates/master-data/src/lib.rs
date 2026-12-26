@@ -6,6 +6,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 
 pub const MASTER_SCHEMA_VERSION: i64 = 2;
+pub const MAX_MASTER_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MasterDataError {
@@ -17,6 +18,12 @@ pub enum MasterDataError {
     Integrity(String),
     #[error("master.sqlite is missing required table {0}")]
     MissingTable(&'static str),
+}
+
+impl MasterDataError {
+    pub fn is_cannot_open(&self) -> bool {
+        matches!(self, Self::Sql(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -410,6 +417,35 @@ impl MasterData {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        Self::validate(connection)
+    }
+
+    /// Only for the standalone, rollback-journal catalog bundled in the APK.
+    pub fn open_packaged_image(bytes: Vec<u8>) -> Result<Self, MasterDataError> {
+        use rusqlite::{DatabaseName, ffi, serialize::OwnedData};
+        let len = bytes.len();
+        if len < 100 || len as u64 > MAX_MASTER_IMAGE_BYTES
+            || !bytes.starts_with(b"SQLite format 3\0") || bytes[18..20] != [1, 1]
+        {
+            return Err(MasterDataError::Integrity("invalid packaged catalog header".into()));
+        }
+        let mut connection = Connection::open_in_memory()?;
+        // SAFETY: deserialize takes ownership of an sqlite3_malloc allocation.
+        // Copy exactly len initialized bytes into that distinct buffer, then
+        // transfer it once to OwnedData so SQLite can free it on close.
+        let image = unsafe {
+            let ptr = std::ptr::NonNull::new(ffi::sqlite3_malloc64(len as u64).cast::<u8>())
+                .ok_or(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_NOMEM), None))?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), len);
+            OwnedData::from_raw_nonnull(ptr, len)
+        };
+        drop(bytes);
+        connection.deserialize(DatabaseName::Main, image, true)?;
+        connection.pragma_update(None, "temp_store", "MEMORY")?;
+        Self::validate(connection)
+    }
+
+    fn validate(connection: Connection) -> Result<Self, MasterDataError> {
         connection.pragma_update(None, "query_only", true)?;
         let integrity: String =
             connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
@@ -1103,6 +1139,10 @@ mod tests {
             MasterData::open_read_only(&path),
             Err(MasterDataError::MissingTable(_))
         ));
+        let error = MasterData::open_packaged_image(std::fs::read(&path).unwrap())
+            .err().unwrap();
+        assert!(matches!(error, MasterDataError::MissingTable(_)));
+        assert!(!error.is_cannot_open());
         std::fs::remove_file(path).unwrap();
     }
 }
