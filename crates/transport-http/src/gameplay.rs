@@ -26,8 +26,8 @@ pub(crate) mod calendar;
 
 const GAME_DATA_RESPONSE_KEY: &str = "ret";
 
-// Refresh cached Shop prices on same-day upgrades to the cheaper CH3 refill.
-const MASTER_OVERLAY_GENERATION: i64 = 14;
+// Refresh cached event windows when upgrading during an active replay.
+const MASTER_OVERLAY_GENERATION: i64 = 15;
 
 fn master_update_time(clock: DeviceClock, slot_revision: i64) -> i64 {
     let local_midnight_utc = clock.local_epoch_day().saturating_mul(86_400)
@@ -260,7 +260,7 @@ pub async fn execute(
                     .map(|row| {
                         let projected;
                         let row = if field_name == "Event_list" {
-                            projected = calendar::overlay(row, &calendar, clock.local_epoch_day());
+                            projected = calendar::overlay(row, &calendar, clock);
                             &projected
                         } else { row };
                         game_data_row_value(state, field_name, result_type, row, pass_overlay)
@@ -1669,7 +1669,19 @@ pub async fn execute(
             request.integer("Event_idx").unwrap_or(0)).await?),
         "setEventReward" => {
             let mutation = mutation(session, rpc, sequence, clock, raw_request)?;
-            let receipt = calendar::claim(state, clock, mutation, request.integer("Event_idx").unwrap_or(0)).await?;
+            let id = request.integer("Event_idx").unwrap_or(0);
+            let receipt = match calendar::claim(state, clock, mutation, id).await {
+                Ok(receipt) => receipt,
+                // A stale open calendar can ask again after a successful claim.
+                // Both stock panels leave their waiting state on a non-Y status.
+                Err(GameplayError::Store(ggfm_persistence_sqlite::StoreError::Domain(
+                    ggfm_domain::DomainError::AlreadyClaimed,
+                ))) => {
+                    crate::runtime_log(&format!("diag calendar group={id} already_claimed"));
+                    return Ok(Some(response_sparse_struct(spec, schema, [("Status".into(), text("N"))])?));
+                }
+                Err(error) => return Err(error),
+            };
             let row = receipt.reward;
             let rewards = receipt.bundle.iter().map(user_reward_wire_value).collect::<Result<_, _>>()?;
             let mut fields = vec![

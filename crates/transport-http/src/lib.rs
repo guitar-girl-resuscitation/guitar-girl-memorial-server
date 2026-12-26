@@ -1831,6 +1831,9 @@ async fn legacy_rpc(
     let started = std::time::Instant::now();
     // Only catalog identifiers. Never log session headers, raw requests or player text.
     let detail = match rpc {
+        "setEventReward" | "getEventRewardList" => format!(
+            " group={:?} local_day={} offset_min={}", request.integer("Event_idx"),
+            clock.local_epoch_day(), clock.utc_offset_minutes),
         "chThirdStage" => format!(" stage={:?}", request.integer("I_id")),
         "setUserFollowerQuest" => format!(" guide={:?} slot={:?}",
             request.integer("I_CurrentID"), request.integer("I_SubID")),
@@ -1873,6 +1876,9 @@ async fn legacy_rpc(
                 gameplay::GameplayError::Protocol(_) => "protocol",
                 gameplay::GameplayError::Invalid(_) => "validation",
                 gameplay::GameplayError::Store(StoreError::Domain(ggfm_domain::DomainError::StaleRequest)) => "stale_sequence",
+                gameplay::GameplayError::Store(StoreError::Domain(ggfm_domain::DomainError::Locked)) => "locked",
+                gameplay::GameplayError::Store(StoreError::Domain(ggfm_domain::DomainError::AlreadyOwned)) => "already_owned",
+                gameplay::GameplayError::Store(StoreError::UnsupportedReward(_)) => "unsupported_reward",
                 gameplay::GameplayError::Store(StoreError::IdempotencyConflict) => "replay_conflict",
                 gameplay::GameplayError::Store(StoreError::Sql(_)) => "sqlite",
                 gameplay::GameplayError::Store(_) => "storage_or_domain",

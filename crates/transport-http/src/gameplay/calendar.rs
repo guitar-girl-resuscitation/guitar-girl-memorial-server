@@ -52,6 +52,25 @@ pub(super) async fn read(state: &AppState, usn: i64) -> Result<Calendar, Gamepla
     Ok(state.database.execute(move |db| db.calendar(usn)).await?)
 }
 
+// Unity's OnRecv converts Unix seconds from a 1970-01-01 09:00 epoch.
+// Its calendar compares Get_date with GgUtil.GetNow by civil date. Preserve
+// the age of each stamp, including accelerated days, relative to that clock.
+// The ledger and actual eligibility always use the device-local day.
+const UNITY_OFFSET: i64 = 9 * 60;
+
+fn stamp_date(clock: DeviceClock, day: i64) -> i32 {
+    let unity_day = (clock.unix_seconds + UNITY_OFFSET * 60).div_euclid(86400);
+    let (y, m, d) = civil_from_days(day + unity_day - clock.local_epoch_day());
+    y * 10000 + m * 100 + d
+}
+
+fn window_boundary(clock: DeviceClock, day: i64, minute: i64) -> String {
+    let minutes = minute + UNITY_OFFSET - i64::from(clock.utc_offset_minutes);
+    let (y, m, d) = civil_from_days(day + minutes.div_euclid(1440));
+    let t = minutes.rem_euclid(1440);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", t / 60, t % 60)
+}
+
 pub(super) async fn list(
     state: &AppState,
     usn: i64,
@@ -79,10 +98,7 @@ pub(super) async fn list(
             .iter()
             .filter(|r| r.group == g.id)
         {
-            let date = progress.days.get(&row.id).map_or(0, |day| {
-                let (y, m, d) = civil_from_days(*day);
-                y * 10000 + m * 100 + d
-            });
+            let date = progress.days.get(&row.id).map_or(0, |day| stamp_date(clock, *day));
             rows.push(event_reward_wire_value(
                 row,
                 text_field(meta, "eventname"),
@@ -148,31 +164,27 @@ pub(super) async fn claim(
         .await?)
 }
 
-pub(super) fn overlay(row: &MasterRow, settings: &Calendar, today: i64) -> MasterRow {
+pub(super) fn overlay(row: &MasterRow, settings: &Calendar, clock: DeviceClock) -> MasterRow {
     let mut row = row.clone();
     let id = master_i64(&row, "idx").unwrap_or(0);
     if !settings.enabled {
         row.insert("isactive".into(), MasterScalar::Integer(0));
-    } else if id > 0 && id == settings.selected_on(today) {
+    } else if id > 0 && id == settings.selected_on(clock.local_epoch_day()) {
         if let Some((first, last)) = settings.window {
-            let date = |day| {
-                let (y, m, d) = civil_from_days(day);
-                format!("{y:04}-{m:02}-{d:02}")
-            };
             // The new-player event also checks account creation. An explicit
             // replay must admit existing saves without altering their identity.
             let start = if id == 202111 {
-                "0001-01-01".to_owned()
+                "0001-01-01 00:00".to_owned()
             } else {
-                date(first)
+                window_boundary(clock, first, 0)
             };
             row.insert(
                 "startdate".into(),
-                MasterScalar::Text(format!("{start} 00:00")),
+                MasterScalar::Text(start),
             );
             row.insert(
                 "enddate".into(),
-                MasterScalar::Text(format!("{} 23:59", date(last))),
+                MasterScalar::Text(window_boundary(clock, last, 1439)),
             );
         }
     }
@@ -237,6 +249,25 @@ pub(crate) async fn change(
         }
         Err(e) => admin_mutation_error(e),
     }
+}
+
+#[test]
+fn stamps_match_unity_today_until_local_midnight() {
+    let now = DeviceClock::new(1798258208, -360).unwrap();
+    let day = now.local_epoch_day();
+    assert_eq!(civil_from_days(day), (2026, 12, 25));
+    assert_eq!(stamp_date(now, day), 20261226);
+    assert_eq!(stamp_date(now, day - 1), 20261225);
+    assert_eq!(window_boundary(now, day, 0), "2026-12-25 15:00");
+    assert_eq!(window_boundary(now, day, 1439), "2026-12-26 14:59");
+    let midnight = (day + 1) * 86400 + 6 * 3600;
+    for (time, expected) in [(midnight - 1, 20261226), (midnight, 20261225)] {
+        assert_eq!(stamp_date(DeviceClock::new(time, -360).unwrap(), day), expected);
+    }
+    // East of Korea the player may already be in the next year.
+    let east = DeviceClock::new(1798722000, 840).unwrap();
+    assert_eq!(civil_from_days(east.local_epoch_day()), (2027, 1, 1));
+    assert_eq!(stamp_date(east, east.local_epoch_day()), 20261231);
 }
 
 #[tokio::test]
@@ -339,6 +370,31 @@ async fn calendar_claims_every_original_tile() {
                 assert!(!receipt.bundle.is_empty());
             }
             list(&state, usn, date, id).await.unwrap();
+            if tile == 1 || tile == 201 {
+                let request_data = NamedRequest {
+                    call: "setEventReward".into(),
+                    fields: BTreeMap::from([("Event_idx".into(), Value::I32(id as i32))]),
+                    raw_fields: vec![],
+                };
+                let before = read(&state, usn).await.unwrap();
+                let again = execute(&state, &session, GameplayCall {
+                    rpc: RpcName::SetEventReward,
+                    locale: "en",
+                    request: &request_data,
+                    clock: date,
+                    sequence: Some(request(now).request_seq),
+                    raw_request: b"reopen",
+                }).await.unwrap().unwrap();
+                let schema = ProtocolSchema::embedded();
+                assert_eq!(again, response_sparse_struct(schema.call_typed(RpcName::SetEventReward),
+                    schema, [("Status".into(), text("N"))]).unwrap());
+                let ids = [tile, tile + 1];
+                let today = date.local_epoch_day();
+                let after = read(&state, usn).await.unwrap();
+                assert_eq!(before.progress(id, &ids, today).days, after.progress(id, &ids, today).days);
+                assert_eq!(after.progress(id, &ids, today).next, None);
+                assert_eq!(after.progress(id, &ids, today + 1).next, Some(tile + 1));
+            }
             count += 1;
         }
     }
