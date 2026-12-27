@@ -13,7 +13,7 @@ def main():
     p.add_argument("--java-home", type=Path, required=True)
     p.add_argument("--server", type=Path, required=True)
     p.add_argument("--master", type=Path, required=True)
-    p.add_argument("--abi", choices=["armeabi-v7a", "arm64-v8a"], required=True)
+    p.add_argument("--abi", choices=["armeabi-v7a", "arm64-v8a", "x86_64"], required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--test-keystore", type=Path, help="Reuse this harness's test-only android-password key")
     args = p.parse_args()
@@ -37,14 +37,16 @@ def main():
     platform = sdk / "platforms/android-35/android.jar"
     host = "windows-x86_64" if os.name == "nt" else "linux-x86_64"
     ndk = sdk / "ndk/27.3.13750724/toolchains/llvm/prebuilt" / host / "bin"
-    compiler = "armv7a-linux-androideabi" if args.abi == "armeabi-v7a" else "aarch64-linux-android"
-    clang = ndk / (compiler + "28-clang" + (".cmd" if os.name == "nt" else ""))
+    # x86_64 is for isolated AVD testing, not a game release ABI.
+    compiler = {"armeabi-v7a": "armv7a-linux-androideabi", "arm64-v8a": "aarch64-linux-android",
+                "x86_64": "x86_64-linux-android"}[args.abi]
+    clang = ndk / (compiler + "24-clang" + (".cmd" if os.name == "nt" else ""))
     lib = out / "lib" / args.abi
     lib.mkdir(parents=True)
     shutil.copyfile(args.server, lib / "libggfm_android_ffi.so")
     run(clang, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-I" + str(root / "include"),
         src / "smoke.c", "-L" + str(lib), "-lggfm_android_ffi", "-landroid",
-        "-o", lib / "libggfm_smoke.so")
+        "-Wl,-z,max-page-size=16384,-z,common-page-size=16384", "-o", lib / "libggfm_smoke.so")
     classes = out / "classes"
     classes.mkdir()
     run(java / ("javac" + exe), "-encoding", "UTF-8", "-source", "8", "-target", "8",
@@ -52,7 +54,7 @@ def main():
     dex = out / "dex"
     dex.mkdir()
     run(java / ("java" + exe), "-cp", bt / "lib/d8.jar", "com.android.tools.r8.D8",
-        "--min-api", "28", "--lib", platform, "--output", dex,
+        "--min-api", "24", "--lib", platform, "--output", dex,
         *sorted(classes.rglob("*.class")))
     assets = out / "assets/ggfm"
     assets.mkdir(parents=True)
@@ -65,7 +67,7 @@ def main():
         for member in sorted(lib.glob("*.so")):
             archive.write(member, f"lib/{args.abi}/{member.name}")
     aligned = out / "aligned.apk"
-    run(bt / ("zipalign" + exe), "-p", "4", unsigned, aligned)
+    run(bt / ("zipalign" + exe), "-P", "16", "4", unsigned, aligned)
     # Ephemeral test-only identity, never the published game's signing key.
     key = args.test_keystore.resolve() if args.test_keystore else out / "smoke-only.jks"
     if args.test_keystore:
